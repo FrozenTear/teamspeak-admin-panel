@@ -46,9 +46,17 @@ async fn list(
 ) -> Result<Json<Vec<wire::MusicBotSummary>>, Response> {
     let supervisor = &state.music_bots.supervisor;
     let infos = supervisor.list().await.map_err(map_music_runtime_error)?;
+    // One `server_connection` scan for the whole list, not one per bot
+    // (load-test §4.9: 8 ms with 3 bots).
+    let servers = if infos.is_empty() {
+        Vec::new()
+    } else {
+        load_servers(&state).await?
+    };
     let mut out = Vec::with_capacity(infos.len());
     for info in infos {
-        let Some(orphaned) = bot_visibility(&state, &user, &info.server_addr).await? else {
+        let Some(orphaned) = bot_visibility_in(&state, &user, &servers, &info.server_addr).await?
+        else {
             continue;
         };
         let liveness = state.music_bots.liveness.snapshot(info.id).await;
@@ -462,24 +470,33 @@ enum AddrMatch {
     Unbound,
 }
 
-async fn match_addr(state: &AppState, server_addr: &str) -> Result<AddrMatch, Response> {
-    let host = match parse_voice_host(server_addr) {
-        Ok(host) => host,
-        Err(_) => return Ok(AddrMatch::Unbound),
-    };
-    let rows = server_connections::list(&state.db).await.map_err(|e| {
+async fn load_servers(state: &AppState) -> Result<Vec<ServerConnection>, Response> {
+    server_connections::list(&state.db).await.map_err(|e| {
         error!(error = %e, "music-bot server lookup failed");
         internal("server lookup failed")
-    })?;
-    Ok(
-        match rows
-            .into_iter()
-            .find(|row| row.enabled && hosts_equal(&row.host, &host))
-        {
-            Some(server) => AddrMatch::Server(Box::new(server)),
-            None => AddrMatch::Unbound,
-        },
-    )
+    })
+}
+
+async fn match_addr(state: &AppState, server_addr: &str) -> Result<AddrMatch, Response> {
+    let rows = load_servers(state).await?;
+    Ok(match_addr_in(&rows, server_addr))
+}
+
+/// [`match_addr`] against rows the caller already loaded, so a handler
+/// that resolves many bots (`GET /api/music-bots`) scans
+/// `server_connection` once per request instead of once per bot.
+fn match_addr_in(rows: &[ServerConnection], server_addr: &str) -> AddrMatch {
+    let host = match parse_voice_host(server_addr) {
+        Ok(host) => host,
+        Err(_) => return AddrMatch::Unbound,
+    };
+    match rows
+        .iter()
+        .find(|row| row.enabled && hosts_equal(&row.host, &host))
+    {
+        Some(server) => AddrMatch::Server(Box::new(server.clone())),
+        None => AddrMatch::Unbound,
+    }
 }
 
 /// `Some(orphaned)` when the caller may see a bot bound to `server_addr`.
@@ -492,7 +509,18 @@ pub(super) async fn bot_visibility(
     user: &crate::auth::extractors::AuthUser,
     server_addr: &str,
 ) -> Result<Option<bool>, Response> {
-    match match_addr(state, server_addr).await? {
+    let rows = load_servers(state).await?;
+    bot_visibility_in(state, user, &rows, server_addr).await
+}
+
+/// [`bot_visibility`] against preloaded `server_connection` rows.
+async fn bot_visibility_in(
+    state: &AppState,
+    user: &crate::auth::extractors::AuthUser,
+    rows: &[ServerConnection],
+    server_addr: &str,
+) -> Result<Option<bool>, Response> {
+    match match_addr_in(rows, server_addr) {
         AddrMatch::Unbound => Ok(if user.is_admin() { Some(true) } else { None }),
         AddrMatch::Server(server) => {
             if user.is_admin() {

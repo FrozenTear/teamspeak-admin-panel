@@ -37,7 +37,6 @@ use ts6_manager_shared::dashboard::{BandwidthSnapshot, DashboardData};
 use crate::app_state::AppState;
 use crate::auth::extractors::RequireServerAccess;
 use crate::control::{ControlBackend, ControlBackendError, ControlResult};
-use crate::repos::server_connections;
 
 use super::models;
 
@@ -123,16 +122,11 @@ async fn handler(
         .map_err(translate_control_error)?;
 
     // PURA-222 — bump `lastSeenAt` so the `/servers` index renders the
-    // operator's "last successful WebQuery probe" column truthfully. Fire-
-    // and-forget: the dashboard response shouldn't fail just because the
-    // bookkeeping write hiccuped, and we already hold a successful
-    // `dashboard` value so the operator-facing 200 is committed.
-    let db = state.db.clone();
-    tokio::spawn(async move {
-        if let Err(e) = server_connections::touch_last_seen(&db, config_id).await {
-            tracing::warn!(err = %e, config_id, "dashboard: touch_last_seen failed");
-        }
-    });
+    // operator's "last successful WebQuery probe" column truthfully. This
+    // only records into memory; `crate::activity` coalesces it and writes
+    // it off the request path (one batched transaction per flush interval)
+    // instead of one fsync'd, conflict-prone row rewrite per GET.
+    state.activity.record_server_seen(config_id);
 
     Ok(Json(dashboard))
 }
@@ -201,6 +195,7 @@ mod tests {
         let control = crate::control::ControlBackendPool::new(false, db.clone());
         AppState {
             db,
+            activity: Default::default(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),

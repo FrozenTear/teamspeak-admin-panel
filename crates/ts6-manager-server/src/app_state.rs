@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
+use crate::activity::ActivityRecorder;
 use crate::config::Config;
 use crate::control::ControlBackendPool;
 use crate::control::sidecar::SidecarClient;
@@ -24,6 +25,11 @@ use ts6_ssrf::{HickoryResolver, Resolver};
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
+    /// Coalesced `lastSeenAt` / `lastLoginAt` writes (see
+    /// [`crate::activity`]). Handlers record into memory; a background
+    /// task flushes every [`crate::activity::ACTIVITY_FLUSH_INTERVAL`].
+    /// Shutdown should call `state.activity.flush(&state.db).await`.
+    pub activity: ActivityRecorder,
     /// HS256 signing secret for access tokens. `Arc<Vec<u8>>` keeps cloning
     /// cheap (axum hands the state to every handler by value).
     pub jwt_secret: Arc<Vec<u8>>,
@@ -167,6 +173,7 @@ impl AppState {
 
         Self {
             db,
+            activity: ActivityRecorder::new(),
             jwt_secret: Arc::new(cfg.jwt_secret.as_bytes().to_vec()),
             jwt_access_expiry: cfg.jwt_access_expiry,
             jwt_refresh_expiry: cfg.jwt_refresh_expiry,

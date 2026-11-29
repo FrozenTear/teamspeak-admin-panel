@@ -119,7 +119,7 @@ async fn list(
         let active = refresh_tokens::count_active_for_user(&state.db, row.id)
             .await
             .unwrap_or(0);
-        out.push(to_wire(&row, active));
+        out.push(to_wire(&state, &row, active));
     }
     Ok(Json(out))
 }
@@ -214,7 +214,7 @@ async fn create(
     )
     .await;
 
-    Ok((StatusCode::CREATED, Json(to_wire(&row, 0))))
+    Ok((StatusCode::CREATED, Json(to_wire(&state, &row, 0))))
 }
 
 async fn detail(
@@ -232,7 +232,7 @@ async fn detail(
     let active = refresh_tokens::count_active_for_user(&state.db, row.id)
         .await
         .unwrap_or(0);
-    Ok(Json(to_wire(&row, active)))
+    Ok(Json(to_wire(&state, &row, active)))
 }
 
 async fn patch_user(
@@ -466,7 +466,7 @@ async fn patch_user(
     let active = refresh_tokens::count_active_for_user(&state.db, updated.id)
         .await
         .unwrap_or(0);
-    Ok(Json(to_wire(&updated, active)))
+    Ok(Json(to_wire(&state, &updated, active)))
 }
 
 async fn delete_user(
@@ -668,7 +668,9 @@ fn validate_username(raw: &str) -> Result<String, Response> {
     Ok(lower)
 }
 
-fn to_wire(row: &users::User, active_session_count: i64) -> AdminUser {
+/// `lastLoginAt` is read through the in-memory activity coalescer, so a
+/// login shows up before the next flush writes it (see [`crate::activity`]).
+fn to_wire(state: &AppState, row: &users::User, active_session_count: i64) -> AdminUser {
     AdminUser {
         id: row.id,
         username: row.username.clone(),
@@ -677,7 +679,7 @@ fn to_wire(row: &users::User, active_session_count: i64) -> AdminUser {
         enabled: row.enabled,
         created_at: row.createdAt,
         updated_at: row.updatedAt,
-        last_login_at: row.lastLoginAt,
+        last_login_at: state.activity.user_last_login(row.id, row.lastLoginAt),
         active_session_count,
     }
 }
@@ -823,6 +825,7 @@ mod tests {
         let control = crate::control::ControlBackendPool::new(false, db.clone());
         AppState {
             db,
+            activity: Default::default(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),
@@ -915,6 +918,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// `lastLoginAt` is coalesced in memory and flushed later; the admin
+    /// list and detail must show a login before that flush, and the same
+    /// value after it.
+    #[tokio::test]
+    async fn last_login_reads_through_unflushed_activity() {
+        let state = fresh_state().await;
+        let aid = seed_user(&state, "boss", "admin").await;
+        let token = mint_token(&state, aid, "boss", "admin");
+        let uid = seed_user(&state, "newbie", "viewer").await;
+        let app = app(state.clone());
+        let get = |uri: String| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header("authorization", auth(&token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp
+            }
+        };
+
+        let detail: AdminUser = read_json(get(format!("/api/users/{uid}")).await).await;
+        assert_eq!(detail.last_login_at, None);
+
+        let at = chrono::Utc::now();
+        state.activity.record_login_at(uid, at);
+        let detail: AdminUser = read_json(get(format!("/api/users/{uid}")).await).await;
+        assert_eq!(detail.last_login_at, Some(at), "unflushed login must show");
+        let list: Vec<AdminUser> = read_json(get("/api/users".into()).await).await;
+        let row = list.iter().find(|u| u.id == uid).unwrap();
+        assert_eq!(row.last_login_at, Some(at));
+        assert!(
+            users::find_by_id(&state.db, uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .lastLoginAt
+                .is_none(),
+            "recording a login must not write the row on the request path"
+        );
+
+        state.activity.flush(&state.db).await;
+        let detail: AdminUser = read_json(get(format!("/api/users/{uid}")).await).await;
+        assert_eq!(detail.last_login_at, Some(at), "flushed value matches");
     }
 
     #[tokio::test]

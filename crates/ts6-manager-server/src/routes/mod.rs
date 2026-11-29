@@ -24,6 +24,20 @@ use ts6_manager_shared::servers::ServerSummary;
 
 use crate::repos::server_connections::ServerConnection;
 
+/// [`server_summary_from_row`] with `lastSeenAt` read through the
+/// in-memory activity coalescer, so a dashboard fetch shows up before the
+/// next flush writes it (see [`crate::activity`]).
+pub(crate) fn server_summary_with_activity(
+    state: &crate::app_state::AppState,
+    row: ServerConnection,
+) -> ServerSummary {
+    let mut summary = server_summary_from_row(row);
+    summary.last_seen_at = state
+        .activity
+        .server_last_seen(summary.id, summary.last_seen_at);
+    summary
+}
+
 /// Translate a DB row into the wire-shape [`ServerSummary`].
 ///
 /// Spec §7.5 requires:
