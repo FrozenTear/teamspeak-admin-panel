@@ -31,7 +31,7 @@ the web UI.
 | `!prev`            | Replay previous track if available                  | No queue history yet (forward-only queue ships in PURA-121). Replies "previous track not yet supported"          |
 | `!vol <0..100>`    | Per-bot volume                                      | Emits `AudioCommand::SetVolume(v/100)` stub. Replies `volume <v>`. (Real volume control lands in WS-2.)          |
 | `!np`              | Reply with now-playing                              | Reads `MusicBotStore::queue_current`. Replies `now playing: <title>` or `queue is empty`                         |
-| `!queue`           | List upcoming tracks                                | Replies `now: <head>` then up to 10 upcoming titles (each cut to 60 chars) and `… and N more`                    |
+| `!queue`           | List upcoming tracks                                | Replies `now: <head>` then up to 10 upcoming titles (each cut to 60 chars, the whole reply kept within TeamSpeak's 1024-byte message limit) and `… and N more`                    |
 | `!help`            | List the commands the invoker may use               | Read-only commands always; control commands only when the invoker passes the bot's policy, else the reason       |
 
 ### Source resolution

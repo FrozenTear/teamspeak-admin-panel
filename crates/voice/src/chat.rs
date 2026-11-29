@@ -54,6 +54,14 @@ pub const QUEUE_REPLY_MAX_TRACKS: usize = 10;
 /// are cut with an ellipsis.
 pub const QUEUE_REPLY_MAX_TITLE_CHARS: usize = 60;
 
+/// TeamSpeak's limit for one text message, in UTF-8 bytes. A longer
+/// reply is not delivered at all, so `!queue` stops listing tracks before
+/// it would pass this (titles in CJK or emoji take 3–4 bytes a character).
+pub const CHAT_MESSAGE_MAX_BYTES: usize = 1024;
+
+/// Bytes `!queue` keeps free for its `… and N more` line, whatever N is.
+const QUEUE_REPLY_MORE_RESERVE: usize = 32;
+
 /// One parsed chat command. The dispatcher decides what to do with it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedCommand {
@@ -359,7 +367,10 @@ async fn handle_queue(bot_id: BotId, store: &Arc<dyn MusicBotStore>) -> String {
 
 /// `!queue` text for a queue whose head is the current track. At most
 /// [`QUEUE_REPLY_MAX_TRACKS`] upcoming tracks, titles cut to
-/// [`QUEUE_REPLY_MAX_TITLE_CHARS`].
+/// [`QUEUE_REPLY_MAX_TITLE_CHARS`], and never more than
+/// [`CHAT_MESSAGE_MAX_BYTES`]: a track line that would not fit is left
+/// out and counted in `… and N more`. Whole lines are added or left out,
+/// so the text is never cut inside a character.
 pub(crate) fn queue_reply(queue: &[Track]) -> String {
     let Some((current, upcoming)) = queue.split_first() else {
         return "queue is empty".to_string();
@@ -369,10 +380,22 @@ pub(crate) fn queue_reply(queue: &[Track]) -> String {
         out.push_str(" | nothing queued after it");
         return out;
     }
+    let mut shown = 0;
     for (n, track) in upcoming.iter().take(QUEUE_REPLY_MAX_TRACKS).enumerate() {
-        out.push_str(&format!("\n{}. {}", n + 1, short_title(&track.title)));
+        let line = format!("\n{}. {}", n + 1, short_title(&track.title));
+        // Room for the "… and N more" line whenever a track follows.
+        let reserve = if n + 1 < upcoming.len() {
+            QUEUE_REPLY_MORE_RESERVE
+        } else {
+            0
+        };
+        if out.len() + line.len() + reserve > CHAT_MESSAGE_MAX_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
     }
-    let more = upcoming.len().saturating_sub(QUEUE_REPLY_MAX_TRACKS);
+    let more = upcoming.len() - shown;
     if more > 0 {
         out.push_str(&format!("\n… and {more} more"));
     }
@@ -1371,6 +1394,37 @@ mod gate_tests {
         }
         // TeamSpeak caps a text message at 1024 bytes.
         assert!(reply.len() < 1024, "reply is {} bytes", reply.len());
+    }
+
+    /// Review finding on #112: titles were cut by characters only, so a
+    /// queue of CJK or emoji titles (3–4 bytes a character) passed
+    /// TeamSpeak's 1024-byte limit and the reply was never delivered.
+    #[test]
+    fn queue_reply_stays_within_the_byte_limit_for_wide_characters() {
+        for wide in ["曲", "🎵"] {
+            let title = wide.repeat(500);
+            let queue: Vec<Track> = (0..200).map(|n| track(n, &title)).collect();
+            let reply = queue_reply(&queue);
+            assert!(
+                reply.len() <= CHAT_MESSAGE_MAX_BYTES,
+                "{wide}: reply is {} bytes",
+                reply.len()
+            );
+            // Every upcoming track is either listed or counted.
+            let listed = reply.lines().count() - 2;
+            assert!(listed >= 1, "{wide}: {reply}");
+            assert!(listed < QUEUE_REPLY_MAX_TRACKS, "{wide}: {reply}");
+            assert!(
+                reply.ends_with(&format!("… and {} more", 199 - listed)),
+                "{wide}: {reply}"
+            );
+        }
+        // A short wide queue is listed in full, with no count line.
+        let short: Vec<Track> = (0..4).map(|n| track(n, &"曲".repeat(500))).collect();
+        let reply = queue_reply(&short);
+        assert_eq!(reply.lines().count(), 4, "{reply}");
+        assert!(!reply.contains("more"), "{reply}");
+        assert!(reply.len() <= CHAT_MESSAGE_MAX_BYTES);
     }
 
     #[tokio::test]
