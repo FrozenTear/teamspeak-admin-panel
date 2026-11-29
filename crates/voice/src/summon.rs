@@ -333,6 +333,14 @@ fn live_director() -> Option<SummonDirector> {
 
 static LIVE_DIRECTOR: Mutex<Option<SummonDirector>> = Mutex::new(None);
 
+/// The server refused a saved bot's handshake as banned or flooding. The
+/// block is per host, so summon connects to that server hold back too.
+pub(crate) fn saved_bot_flood_refusal(server: &str) {
+    if let Some(director) = live_director() {
+        director.note_flood_refusal(server);
+    }
+}
+
 /// A saved bot heard a summon line as a private message, a poke, or
 /// server chat. The caller is not in that bot's channel.
 pub(crate) fn saved_bot_heard_crossing(server: &str, caller: u16, line: &str) {

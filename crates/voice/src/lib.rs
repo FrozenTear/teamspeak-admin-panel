@@ -27,7 +27,7 @@ mod summon;
 mod supervisor;
 mod voice_bug_report;
 
-pub use backoff::{BackoffConfig, ExponentialBackoff};
+pub use backoff::{BackoffConfig, ExponentialBackoff, Refusal};
 pub use chat::{ParseError as ChatParseError, ParsedCommand, parse as parse_chat_command};
 pub use command::{AudioCommand, AudioSource, BotCommand, ChannelId, QueueCommand};
 pub use config::{BotConfig, BotId};

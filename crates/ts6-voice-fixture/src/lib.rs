@@ -51,8 +51,11 @@ pub async fn wait_for_connected(con: &mut Connection, timeout: Duration) -> Resu
                     info!("identity upgraded — handshake will resume");
                 }
                 Some(Ok(other)) => debug!(?other, "stream item during handshake"),
+                // Keep the tsclientlib error as the source so a caller can
+                // downcast a server refusal (`ConnectTs(ClientTooManyClones)`).
+                // `{:#}` still prints the full reason.
                 Some(Err(err)) => {
-                    return Err(anyhow::anyhow!("stream error during handshake: {err}"));
+                    return Err(anyhow::Error::new(err).context("stream error during handshake"));
                 }
                 None => return Ok(false),
             }
