@@ -68,6 +68,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::chat::{ParsedCommand, parse as parse_chat};
 use crate::command::AudioSource;
+use crate::perms::{Caller, Denial, PolicyCell, may_control_any, read_policy};
 
 /// Largest cap the music process will accept. A larger value is refused
 /// so it is not stored. This is not a default.
@@ -311,6 +312,11 @@ struct SummonState {
     /// apart from the pools so it does not depend on summon being armed,
     /// and it stays for the life of the process.
     volumes: BTreeMap<String, VolumeHandle>,
+    /// Each saved bot's live chat-command policy, per server, keyed like
+    /// `volumes`. A summon client obeys a caller any of these admits:
+    /// summoning is a control command, and so is everything typed in a
+    /// summon client's channel.
+    policies: BTreeMap<String, BTreeMap<u64, PolicyCell>>,
 }
 
 /// Summon clients a server may hold at once for a stored cap. Zero means
@@ -376,6 +382,7 @@ impl SummonDirector {
                 next_summon: 1,
                 servers: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                policies: BTreeMap::new(),
             })),
             live: Arc::new(Mutex::new(None)),
         }
@@ -403,6 +410,30 @@ impl SummonDirector {
     /// [`Self::server_volume`].
     pub(crate) fn volume_for(&self, server: &str) -> Option<VolumeHandle> {
         self.lock().volumes.get(&canon_server_addr(server)).cloned()
+    }
+
+    /// Track a saved bot's live chat-command policy for `server`. The
+    /// supervisor registers it when the bot is spawned; a later write to
+    /// the cell applies to this server's summon clients at once.
+    pub(crate) fn register_policy(&self, server: &str, bot_id: u64, policy: PolicyCell) {
+        self.lock()
+            .policies
+            .entry(canon_server_addr(server))
+            .or_default()
+            .insert(bot_id, policy);
+    }
+
+    /// May `caller` summon, or drive a summon client, on `server`? Yes
+    /// when any saved bot on that server would let them use its control
+    /// commands. See [`may_control_any`].
+    pub fn summon_access(&self, server: &str, caller: Option<&Caller>) -> Result<(), Denial> {
+        let policies: Vec<_> = self
+            .lock()
+            .policies
+            .get(&canon_server_addr(server))
+            .map(|cells| cells.values().map(read_policy).collect())
+            .unwrap_or_default();
+        may_control_any(&policies, caller)
     }
 
     /// Remember a saved bot. `cap` is the number carried on this push.
@@ -450,7 +481,11 @@ impl SummonDirector {
     /// and stops that server's summon clients. The stored cap is left in
     /// place.
     pub fn forget_saved(&self, server: &str, bot_id: u64) {
-        self.lock().forget_saved(server, bot_id);
+        let mut state = self.lock();
+        if let Some(cells) = state.policies.get_mut(&canon_server_addr(server)) {
+            cells.remove(&bot_id);
+        }
+        state.forget_saved(server, bot_id);
     }
 
     /// A summon line one of our clients heard, or the panel delivered.

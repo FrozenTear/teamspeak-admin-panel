@@ -4397,3 +4397,134 @@ async fn the_home_picker_lists_the_channels_on_that_voice_port() {
     let unknown = get_channels("10.255.255.1:9987").await;
     assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
 }
+
+async fn command_policy_call(
+    app: &Router,
+    token: &str,
+    id: u64,
+    body: Option<serde_json::Value>,
+) -> axum::http::Response<Body> {
+    let builder = Request::builder()
+        .method(if body.is_some() {
+            Method::PUT
+        } else {
+            Method::GET
+        })
+        .uri(format!("/api/music-bots/{id}/command-policy"))
+        .header("authorization", auth_header(token));
+    let req = match body {
+        Some(json) => builder
+            .header("content-type", "application/json")
+            .body(json_body(&json))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    app.clone().oneshot(req).await.unwrap()
+}
+
+/// Chat-command gating: the policy reads as the default until one is
+/// stored, a moderator+ can replace it, it is normalized and persisted
+/// for boot rehydration, bad input is a 400, and a viewer cannot write.
+#[tokio::test]
+async fn command_policy_reads_default_then_stores_a_new_one() {
+    let (app, token, state) = make_test_app().await;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/music-bots")
+                .header("authorization", auth_header(&token))
+                .header("content-type", "application/json")
+                .body(json_body(&create_bot_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bot: wire::MusicBotSummary = read_json(resp).await;
+    let id = bot.id.0;
+
+    let resp = command_policy_call(&app, &token, id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let current: wire::ChatCommandPolicyResponse = read_json(resp).await;
+    assert!(current.is_default);
+    assert_eq!(current.policy, wire::DEFAULT_CHAT_COMMAND_POLICY);
+
+    let resp = command_policy_call(
+        &app,
+        &token,
+        id,
+        Some(serde_json::json!({"mode": "groups", "serverGroupIds": [9, 6, 9]})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let set: wire::ChatCommandPolicyResponse = read_json(resp).await;
+    let expected = wire::ChatCommandPolicy::Groups {
+        server_group_ids: vec![6, 9],
+    };
+    assert_eq!(set.policy, expected);
+    assert!(!set.is_default);
+
+    let resp = command_policy_call(&app, &token, id, None).await;
+    let read: wire::ChatCommandPolicyResponse = read_json(resp).await;
+    assert_eq!(read.policy, expected);
+    assert!(!read.is_default);
+    let rows = crate::repos::music_bot_runtime::list(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].command_policy(), Some(expected.clone()));
+
+    // Group 0 is not a group.
+    let resp = command_policy_call(
+        &app,
+        &token,
+        id,
+        Some(serde_json::json!({"mode": "groups", "serverGroupIds": [0]})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // Unknown mode is rejected by the body parser.
+    let resp = command_policy_call(
+        &app,
+        &token,
+        id,
+        Some(serde_json::json!({"mode": "anyone"})),
+    )
+    .await;
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+
+    // A viewer may not change it.
+    let viewer_id = seed_user_role(&state, "viewer-policy", "viewer").await;
+    let viewer = mint_token_role(&state, viewer_id, "viewer-policy", "viewer");
+    let resp = command_policy_call(
+        &app,
+        &viewer,
+        id,
+        Some(serde_json::json!({"mode": "everyone"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = command_policy_call(&app, &token, id, None).await;
+    let unchanged: wire::ChatCommandPolicyResponse = read_json(resp).await;
+    assert_eq!(unchanged.policy, expected);
+
+    // An unknown bot is a 404 on both verbs.
+    assert_eq!(
+        command_policy_call(&app, &token, 9_999, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        command_policy_call(
+            &app,
+            &token,
+            9_999,
+            Some(serde_json::json!({"mode": "everyone"}))
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
