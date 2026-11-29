@@ -54,7 +54,7 @@ async fn migrations_runner_is_idempotent() {
     );
     assert_eq!(
         second.skipped.len(),
-        20,
+        21,
         "second run should skip every migration applied on the first run"
     );
 }
