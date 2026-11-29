@@ -10,6 +10,8 @@
 // `default = ["server"]`.
 
 #[cfg(feature = "server")]
+mod activity;
+#[cfg(feature = "server")]
 mod app_state;
 #[cfg(feature = "server")]
 mod audit;
@@ -183,6 +185,12 @@ mod server_entry {
 
         let serve_cfg = ServeConfig::new();
         let state = app_state::AppState::from_config(&cfg, database.clone());
+
+        // Coalesced `lastSeenAt` / `lastLoginAt` writes (load-test §4.4,
+        // §4.9): handlers record into memory and this task writes them in
+        // one transaction per `ACTIVITY_FLUSH_INTERVAL`. The final flush on
+        // shutdown is `state.activity.flush(&state.db).await`.
+        state.activity.spawn_flusher(database.clone());
 
         // PURA-223 — if a previous run uploaded a cookie via the UI, the
         // path was persisted to `app_setting:yt_cookie_path`. Prefer that
