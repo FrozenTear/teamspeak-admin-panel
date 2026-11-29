@@ -38,7 +38,9 @@ terminated, connection then closed by the server:
 
 import json
 import os
+import select
 import shutil
+import signal
 import socketserver
 import stat
 import sys
@@ -115,6 +117,82 @@ def _self_check_private_cookies():
 if __name__ == "__main__" and sys.argv[1:] == ["--self-check-cookies"]:
     _self_check_private_cookies()
     raise SystemExit(0)
+
+
+# The resolver must not outlive the process that spawned it. A server
+# killed by SIGTERM (no handler) or SIGKILL never runs its ``kill_on_drop``,
+# and each orphan held up to ~100 MiB plus a .py/.sock pair in /tmp.
+# Three exits, any one is enough:
+#   - SIGTERM / SIGINT / SIGHUP: the supervisor's own stop, or the
+#     PR_SET_PDEATHSIG it installs before exec.
+#   - EOF on stdin: the supervisor keeps the write end of a pipe open for
+#     as long as it runs; the kernel closes it when the parent dies for any
+#     reason. Only when ``TS6_RESOLVER_PARENT_PIPE=1`` says stdin is that
+#     pipe, so a manual run with a terminal or /dev/null on stdin is not
+#     ended by it.
+#   - the parent pid changed (reparented to init or a subreaper).
+# Each exit removes the socket and, when it is the temp copy the
+# supervisor wrote, this script. Installed before ``import yt_dlp`` so a
+# parent that dies during the slow import is still noticed.
+_PARENT_PIPE_ENV = "TS6_RESOLVER_PARENT_PIPE"
+_TEMP_SCRIPT_PREFIX = "ts6-yt-resolver-"
+_owned_paths = []
+
+
+def _remove_owned_files():
+    for path in _owned_paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _exit_now(*_args):
+    _remove_owned_files()
+    os._exit(0)
+
+
+def _watch_parent(parent_pid, use_pipe):
+    while True:
+        if use_pipe:
+            try:
+                ready, _, _ = select.select([0], [], [], 1.0)
+            except (OSError, ValueError):
+                ready, use_pipe = [], False
+            if ready:
+                try:
+                    data = os.read(0, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                continue
+        else:
+            time.sleep(1.0)
+        if os.getppid() != parent_pid:
+            break
+    print("yt-resolver: parent process is gone — exiting", file=sys.stderr, flush=True)
+    _exit_now()
+
+
+def _install_parent_guard(sock_path):
+    _owned_paths.append(sock_path)
+    script = os.path.abspath(__file__)
+    if os.path.basename(script).startswith(_TEMP_SCRIPT_PREFIX):
+        _owned_paths.append(script)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _exit_now)
+    use_pipe = os.environ.get(_PARENT_PIPE_ENV) == "1"
+    threading.Thread(
+        target=_watch_parent,
+        args=(os.getppid(), use_pipe),
+        name="parent-watch",
+        daemon=True,
+    ).start()
+
+
+if __name__ == "__main__" and len(sys.argv) == 2:
+    _install_parent_guard(sys.argv[1])
 
 
 def _load_yt_dlp():
