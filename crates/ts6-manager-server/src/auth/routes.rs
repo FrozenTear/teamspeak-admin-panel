@@ -124,8 +124,9 @@ async fn login(
     .await
     .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"))?;
 
-    // lastLoginAt bump — best-effort; failure here doesn't break login.
-    let _ = users::mark_login(&state.db, user.id).await;
+    // lastLoginAt bump — recorded in memory and flushed off the request
+    // path by `crate::activity`; it can no longer fail or slow the login.
+    state.activity.record_login(user.id);
 
     Ok(Json(TokenPairResponse {
         access_token: access,
@@ -313,6 +314,7 @@ mod tests {
         let control = crate::control::ControlBackendPool::new(false, db.clone());
         AppState {
             db,
+            activity: Default::default(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more-bytes".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),
@@ -385,9 +387,9 @@ mod tests {
     #[tokio::test]
     async fn login_happy_path_returns_token_pair() {
         let state = fresh_state().await;
-        seed_user(&state, "alice", "Hunter2!ok", "viewer").await;
+        let uid = seed_user(&state, "alice", "Hunter2!ok", "viewer").await;
 
-        let resp = app(state)
+        let resp = app(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -405,13 +407,18 @@ mod tests {
         let body: TokenPairResponse = read_json(resp).await;
         assert!(!body.access_token.is_empty());
         assert_eq!(body.refresh_token.len(), 128, "spec §6.5.1: 64 bytes hex");
+        // `lastLoginAt` is recorded for the coalesced flush, not written
+        // on the request path.
+        assert!(state.activity.user_last_login(uid, None).is_some());
+        let row = users::find_by_id(&state.db, uid).await.unwrap().unwrap();
+        assert!(row.lastLoginAt.is_none());
     }
 
     #[tokio::test]
     async fn login_wrong_password_returns_401() {
         let state = fresh_state().await;
-        seed_user(&state, "alice", "Hunter2!ok", "viewer").await;
-        let resp = app(state)
+        let uid = seed_user(&state, "alice", "Hunter2!ok", "viewer").await;
+        let resp = app(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -426,6 +433,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state.activity.user_last_login(uid, None).is_none(),
+            "a failed login must not record lastLoginAt"
+        );
     }
 
     #[tokio::test]

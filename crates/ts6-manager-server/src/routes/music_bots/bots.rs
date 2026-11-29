@@ -38,6 +38,105 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/music-bots/{id}/join", post(join))
         .route("/api/music-bots/{id}/leave", post(leave))
         .route("/api/music-bots/{id}/events", get(events_sse))
+        .route(
+            "/api/music-bots/{id}/command-policy",
+            get(get_command_policy).put(put_command_policy),
+        )
+}
+
+/// `GET /api/music-bots/{id}/command-policy` — who may use this bot's
+/// chat control commands. The stored value, or the default when none is
+/// stored (`isDefault: true`). Same visibility as the detail route.
+async fn get_command_policy(
+    State(state): State<AppState>,
+    RequireAuth(user): RequireAuth,
+    Path(id): Path<u64>,
+) -> Result<Json<wire::ChatCommandPolicyResponse>, Response> {
+    let infos = state
+        .music_bots
+        .supervisor
+        .list()
+        .await
+        .map_err(map_music_runtime_error)?;
+    let info = infos
+        .into_iter()
+        .find(|i| i.id == music_bot::BotId(id))
+        .ok_or_else(|| not_found("bot not found"))?;
+    if bot_visibility(&state, &user, &info.server_addr)
+        .await?
+        .is_none()
+    {
+        return Err(not_found("bot not found"));
+    }
+    let stored = crate::repos::music_bot_runtime::get(&state.db, id as i64)
+        .await
+        .map_err(|err| {
+            error!(bot = id, ?err, "command policy read failed");
+            internal("command policy read failed")
+        })?
+        .and_then(|row| row.command_policy());
+    Ok(Json(wire::ChatCommandPolicyResponse {
+        bot_id: wire::BotId(id),
+        is_default: stored.is_none(),
+        policy: stored.unwrap_or_default(),
+    }))
+}
+
+/// `PUT /api/music-bots/{id}/command-policy` — replace the policy. Body
+/// is the policy itself, e.g. `{"mode":"groups","serverGroupIds":[6]}`.
+/// Stored first (so it survives a restart), then applied to the live
+/// bot and its server's summon clients without a reconnect. The panel's
+/// own controls are never gated, so no value locks an admin out.
+async fn put_command_policy(
+    State(state): State<AppState>,
+    RequireModerator(user): RequireModerator,
+    Path(id): Path<u64>,
+    Json(policy): Json<wire::ChatCommandPolicy>,
+) -> Result<Json<wire::ChatCommandPolicyResponse>, Response> {
+    let started = Instant::now();
+    let policy = policy.normalized().map_err(|msg| validation(&msg))?;
+    let binding = require_bot_write(&state, &user, id).await?;
+    let stored = crate::repos::music_bot_runtime::set_command_policy(&state.db, id as i64, &policy)
+        .await
+        .map_err(|err| {
+            error!(bot = id, ?err, "command policy write failed");
+            internal("command policy write failed")
+        })?;
+    if !stored {
+        // The bot runs but was never persisted (its create-time write
+        // failed). Apply live anyway; it reverts on the next restart.
+        warn!(
+            bot = id,
+            "music bot has no stored row; command policy applies until restart"
+        );
+    }
+    state
+        .music_bots
+        .supervisor
+        .send(
+            music_bot::BotId(id),
+            BotCommand::SetCommandPolicy(policy.clone()),
+        )
+        .await
+        .map_err(translate_send_error)?;
+    let detail = serde_json::to_string(&policy).unwrap_or_default();
+    audit::AuditEntry::success(
+        binding.as_ref().map(|server| server.id).unwrap_or(0),
+        0,
+        user.id,
+        &user.username,
+        "music_bot.command_policy",
+        Some(id as i64),
+        &detail,
+        started.elapsed(),
+    )
+    .emit();
+    info!(bot = id, policy = %detail, "music-bot chat command policy set");
+    Ok(Json(wire::ChatCommandPolicyResponse {
+        bot_id: wire::BotId(id),
+        policy,
+        is_default: false,
+    }))
 }
 
 async fn list(
@@ -46,9 +145,17 @@ async fn list(
 ) -> Result<Json<Vec<wire::MusicBotSummary>>, Response> {
     let supervisor = &state.music_bots.supervisor;
     let infos = supervisor.list().await.map_err(map_music_runtime_error)?;
+    // One `server_connection` scan for the whole list, not one per bot
+    // (load-test §4.9: 8 ms with 3 bots).
+    let servers = if infos.is_empty() {
+        Vec::new()
+    } else {
+        load_servers(&state).await?
+    };
     let mut out = Vec::with_capacity(infos.len());
     for info in infos {
-        let Some(orphaned) = bot_visibility(&state, &user, &info.server_addr).await? else {
+        let Some(orphaned) = bot_visibility_in(&state, &user, &servers, &info.server_addr).await?
+        else {
             continue;
         };
         let liveness = state.music_bots.liveness.snapshot(info.id).await;
@@ -462,24 +569,33 @@ enum AddrMatch {
     Unbound,
 }
 
-async fn match_addr(state: &AppState, server_addr: &str) -> Result<AddrMatch, Response> {
-    let host = match parse_voice_host(server_addr) {
-        Ok(host) => host,
-        Err(_) => return Ok(AddrMatch::Unbound),
-    };
-    let rows = server_connections::list(&state.db).await.map_err(|e| {
+async fn load_servers(state: &AppState) -> Result<Vec<ServerConnection>, Response> {
+    server_connections::list(&state.db).await.map_err(|e| {
         error!(error = %e, "music-bot server lookup failed");
         internal("server lookup failed")
-    })?;
-    Ok(
-        match rows
-            .into_iter()
-            .find(|row| row.enabled && hosts_equal(&row.host, &host))
-        {
-            Some(server) => AddrMatch::Server(Box::new(server)),
-            None => AddrMatch::Unbound,
-        },
-    )
+    })
+}
+
+async fn match_addr(state: &AppState, server_addr: &str) -> Result<AddrMatch, Response> {
+    let rows = load_servers(state).await?;
+    Ok(match_addr_in(&rows, server_addr))
+}
+
+/// [`match_addr`] against rows the caller already loaded, so a handler
+/// that resolves many bots (`GET /api/music-bots`) scans
+/// `server_connection` once per request instead of once per bot.
+fn match_addr_in(rows: &[ServerConnection], server_addr: &str) -> AddrMatch {
+    let host = match parse_voice_host(server_addr) {
+        Ok(host) => host,
+        Err(_) => return AddrMatch::Unbound,
+    };
+    match rows
+        .iter()
+        .find(|row| row.enabled && hosts_equal(&row.host, &host))
+    {
+        Some(server) => AddrMatch::Server(Box::new(server.clone())),
+        None => AddrMatch::Unbound,
+    }
 }
 
 /// `Some(orphaned)` when the caller may see a bot bound to `server_addr`.
@@ -492,7 +608,18 @@ pub(super) async fn bot_visibility(
     user: &crate::auth::extractors::AuthUser,
     server_addr: &str,
 ) -> Result<Option<bool>, Response> {
-    match match_addr(state, server_addr).await? {
+    let rows = load_servers(state).await?;
+    bot_visibility_in(state, user, &rows, server_addr).await
+}
+
+/// [`bot_visibility`] against preloaded `server_connection` rows.
+async fn bot_visibility_in(
+    state: &AppState,
+    user: &crate::auth::extractors::AuthUser,
+    rows: &[ServerConnection],
+    server_addr: &str,
+) -> Result<Option<bool>, Response> {
+    match match_addr_in(rows, server_addr) {
         AddrMatch::Unbound => Ok(if user.is_admin() { Some(true) } else { None }),
         AddrMatch::Server(server) => {
             if user.is_admin() {

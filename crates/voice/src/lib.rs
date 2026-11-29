@@ -17,6 +17,7 @@ mod command;
 mod config;
 mod event;
 pub mod healthcheck;
+mod perms;
 mod quiet_session;
 mod runtime;
 pub mod runtime_api;
@@ -27,11 +28,12 @@ mod summon;
 mod supervisor;
 mod voice_bug_report;
 
-pub use backoff::{BackoffConfig, ExponentialBackoff};
+pub use backoff::{BackoffConfig, ExponentialBackoff, Refusal};
 pub use chat::{ParseError as ChatParseError, ParsedCommand, parse as parse_chat_command};
 pub use command::{AudioCommand, AudioSource, BotCommand, ChannelId, QueueCommand};
 pub use config::{BotConfig, BotId};
 pub use event::{BotError, BotEvent, DisconnectKind};
+pub use perms::{ChatCommandPolicy, DEFAULT_CHAT_COMMAND_POLICY};
 pub use runtime::ensure_voice_runtime;
 pub use state::{BotState, IllegalTransition};
 pub use store::{
@@ -39,9 +41,10 @@ pub use store::{
     PlaylistName, SNAPSHOT_VERSION, StoreError, StoreResult, Track, TrackId,
 };
 pub use summon::{
-    Heard, MAX_SUMMON_CAP, MIN_PARALLEL_SUMMONS, SummonDirector, canon_server_addr, parallel_limit,
+    Heard, MAX_SUMMON_CAP, MIN_PARALLEL_SUMMONS, SummonDirector, SummonShutdown, canon_server_addr,
+    parallel_limit,
 };
-pub use supervisor::{BotHandle, BotInfo, BotSupervisor, SendError, spawn_bot};
+pub use supervisor::{BotHandle, BotInfo, BotSupervisor, SendError, ShutdownSummary, spawn_bot};
 
 /// Voice `context` bag for `POST /api/bug-reports` (PR #28).
 ///
@@ -61,6 +64,12 @@ pub use voice_bug_report::{
 /// Re-exported from `music-bot-audio` so the server crate can warm the
 /// resolver without taking a direct dependency on the audio crate.
 pub use music_bot_audio::resolver::warm_up as warm_resolver;
+
+/// Stop the persistent yt-dlp resolver on a graceful exit: the Python
+/// process is stopped and its socket and script are removed. A no-op when
+/// it was never started. Re-exported for the same reason as
+/// [`warm_resolver`].
+pub use music_bot_audio::resolver::shutdown as shutdown_resolver;
 
 /// Install the music-library jail root (`MUSIC_DIR`) for in-process
 /// playback. The music unit binary calls

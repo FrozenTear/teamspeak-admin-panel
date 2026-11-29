@@ -273,6 +273,7 @@ mod route_tests {
         let control = ControlBackendPool::new(false, db.clone());
         AppState {
             db,
+            activity: Default::default(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),

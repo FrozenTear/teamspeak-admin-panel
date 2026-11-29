@@ -29,7 +29,8 @@ pub struct User {
 
 /// Fields supplied by the caller on insert. `id`, `createdAt`, and
 /// `updatedAt` are server-managed; `lastLoginAt` starts null and is bumped
-/// by `mark_login`.
+/// on login through `crate::activity` (coalesced, flushed off the request
+/// path).
 #[derive(Debug, Clone)]
 pub struct NewUser {
     pub username: String,
@@ -186,16 +187,6 @@ pub async fn set_password_hash(db: &Database, id: i64, password_hash: String) ->
         .bind(("hash", password_hash))
         .await
         .context("set_password_hash query failed")?
-        .check()?;
-    Ok(())
-}
-
-pub async fn mark_login(db: &Database, id: i64) -> Result<()> {
-    let sql = "UPDATE type::record('user', $id) MERGE { lastLoginAt: time::now() };";
-    db.query(sql)
-        .bind(("id", id))
-        .await
-        .context("mark_login query failed")?
         .check()?;
     Ok(())
 }

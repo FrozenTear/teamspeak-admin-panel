@@ -34,7 +34,7 @@ use crate::app_state::AppState;
 use crate::auth::extractors::{RequireAdmin, RequireAuth};
 use crate::crypto;
 use crate::repos::server_connections::{self, NewServerConnection, PatchServerConnection};
-use crate::routes::server_summary_from_row;
+use crate::routes::{server_summary_from_row, server_summary_with_activity};
 
 const DEFAULT_WEBQUERY_PORT: i64 = 10080;
 const DEFAULT_SSH_PORT: i64 = 10022;
@@ -72,7 +72,9 @@ async fn list(
             })?
     };
     Ok(Json(
-        rows.into_iter().map(server_summary_from_row).collect(),
+        rows.into_iter()
+            .map(|row| server_summary_with_activity(&state, row))
+            .collect(),
     ))
 }
 
@@ -209,7 +211,7 @@ async fn patch_server(
     state.webquery.remove(id).await;
     state.control.remove(id).await;
 
-    Ok(Json(server_summary_from_row(row)))
+    Ok(Json(server_summary_with_activity(&state, row)))
 }
 
 /// PURA-222 — `DELETE /api/servers/{id}`. Admin-only. Returns `204 No
@@ -281,6 +283,7 @@ mod tests {
         let control = crate::control::ControlBackendPool::new(false, db.clone());
         AppState {
             db,
+            activity: Default::default(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),
@@ -852,9 +855,9 @@ mod tests {
         assert_eq!(rows.len(), 1, "non-admin DELETE must not remove rows");
     }
 
-    /// PURA-222 — `lastSeenAt` rides the `GET /api/servers` response; the
-    /// bookkeeping repo helper must round-trip a timestamp into
-    /// `ServerSummary.last_seen_at` so the FE can render the column.
+    /// PURA-222 — `lastSeenAt` rides the `GET /api/servers` response. A
+    /// recorded-but-unflushed sighting must already show (read-through of
+    /// the in-memory coalescer), and must still show once it is flushed.
     #[tokio::test]
     async fn touch_last_seen_surfaces_on_server_list_payload() {
         let state = fresh_state().await;
@@ -881,25 +884,48 @@ mod tests {
             "fresh row must have lastSeenAt: null until first dashboard fetch"
         );
 
-        server_connections::touch_last_seen(&state.db, server_id)
-            .await
-            .unwrap();
+        let seen = chrono::Utc::now();
+        state.activity.record_server_seen_at(server_id, seen);
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/api/servers")
-                    .header("authorization", auth_header(&token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body: Vec<ServerSummary> = read_json(resp).await;
-        assert!(
-            body[0].last_seen_at.is_some(),
-            "post-touch row must surface a non-null lastSeenAt: {body:?}"
+        let list = || async {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/servers")
+                        .header("authorization", auth_header(&token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            read_json::<Vec<ServerSummary>>(resp).await
+        };
+
+        let body = list().await;
+        assert_eq!(
+            body[0].last_seen_at,
+            Some(seen),
+            "an unflushed sighting must surface through the in-memory value: {body:?}"
         );
+        assert!(
+            server_connections::find_by_id(&state.db, server_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lastSeenAt
+                .is_none(),
+            "recording must not write the row on the request path"
+        );
+
+        assert_eq!(state.activity.flush(&state.db).await, 1);
+        let body = list().await;
+        assert_eq!(
+            body[0].last_seen_at,
+            Some(seen),
+            "post-flush row must surface the same lastSeenAt from the DB: {body:?}"
+        );
+        assert_eq!(state.activity.pending_len(), 0);
     }
 }

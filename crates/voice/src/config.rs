@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::backoff::BackoffConfig;
+use crate::perms::ChatCommandPolicy;
 
 /// Per-bot configuration handed to `BotSupervisor::spawn`. The supervisor
 /// stamps a `BotId` onto each spawn; everything else comes from here.
@@ -44,6 +45,13 @@ pub struct BotConfig {
     /// PURA-357 `music_bot_runtime` rows) still deserialize.
     #[serde(default)]
     pub voice_split_wire_task: bool,
+    /// Who may use chat control commands (`!play`, `!skip`, `!vol`, …).
+    /// Read-only commands stay open. `#[serde(default)]` gives a config
+    /// without the field (a row saved before gating, or a push from an
+    /// older panel) [`crate::DEFAULT_CHAT_COMMAND_POLICY`]. The live value
+    /// is changed with `BotCommand::SetCommandPolicy`.
+    #[serde(default)]
+    pub command_policy: ChatCommandPolicy,
 }
 
 impl BotConfig {
@@ -59,7 +67,13 @@ impl BotConfig {
             handshake_timeout: Duration::from_secs(30),
             event_buffer: 64,
             voice_split_wire_task: false,
+            command_policy: ChatCommandPolicy::default(),
         }
+    }
+
+    pub fn with_command_policy(mut self, policy: ChatCommandPolicy) -> Self {
+        self.command_policy = policy;
+        self
     }
 
     /// PURA-396 — set the legacy force-on flag for the split wire/control
@@ -142,5 +156,26 @@ mod tests {
         let restored: BotConfig =
             serde_json::from_value(value).expect("legacy JSON without the field must load");
         assert!(!restored.voice_split_wire_task);
+    }
+
+    /// A config persisted or pushed before command gating has no
+    /// `command_policy`; it loads with the documented default.
+    #[test]
+    fn legacy_config_json_without_command_policy_gets_the_default() {
+        let mut value = serde_json::to_value(
+            BotConfig::new("bot", "/tmp/bot.identity")
+                .with_command_policy(ChatCommandPolicy::Everyone),
+        )
+        .expect("serialize BotConfig");
+        value
+            .as_object_mut()
+            .expect("config serializes as a JSON object")
+            .remove("command_policy")
+            .expect("the field is present in a fresh config");
+        let restored: BotConfig = serde_json::from_value(value).expect("legacy JSON must load");
+        assert_eq!(
+            restored.command_policy,
+            crate::perms::DEFAULT_CHAT_COMMAND_POLICY
+        );
     }
 }

@@ -509,6 +509,98 @@ pub enum BotEventWire {
     },
 }
 
+/// Who may use a music bot's chat **control** commands (`!play`,
+/// `!radio`, `!stop`, `!pause`, `!resume`, `!skip`, `!prev`, `!vol`).
+/// Read-only commands (`!help`, `!np`, `!queue`) are open to everyone
+/// in the bot's channel whatever this says. Set per saved bot; summon
+/// clients on a server follow the saved bots there (a caller any saved
+/// bot on that server would obey may summon and drive a summon client).
+///
+/// The wire is internally tagged on `mode`:
+/// `{"mode":"everyone"}`, `{"mode":"registered"}`,
+/// `{"mode":"groups","serverGroupIds":[6,9]}`.
+///
+/// The panel's own music controls are never gated by this: a panel admin
+/// can always drive the bot and change this setting, so no choice here
+/// locks the admin out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum ChatCommandPolicy {
+    /// Anyone who can type in the bot's channel. This is how every bot
+    /// behaved before command gating existed.
+    Everyone,
+    /// Anyone in at least one server group other than the server's
+    /// default group (`virtualserver_default_server_group`, "Guest" on a
+    /// stock server). Guests are refused; any group the server hands out
+    /// (admins, moderators, members, …) is allowed. Needs no group ids,
+    /// so it is safe to apply to bots that were saved before gating.
+    Registered,
+    /// Only members of one of these server groups. An **empty** list is
+    /// deliberate: nobody may control the bot from chat, and it is
+    /// driven from the panel only. Denial replies say so.
+    #[serde(rename_all = "camelCase")]
+    Groups { server_group_ids: Vec<u64> },
+}
+
+/// The policy a bot gets when none is stored: every bot saved before
+/// command gating existed (its `music_bot_runtime` row has no policy), a
+/// bot created without one, and a bot config pushed by an older panel.
+///
+/// **Product decision, kept in this one place.** `Registered` is
+/// secure-by-default against drive-by guests but needs no per-server
+/// group ids and cannot lock out anyone the server has given a group
+/// (admins included). The alternatives are `Everyone` (no behaviour
+/// change on upgrade) and `Groups { [] }` (chat control off until an
+/// admin picks groups).
+pub const DEFAULT_CHAT_COMMAND_POLICY: ChatCommandPolicy = ChatCommandPolicy::Registered;
+
+/// Longest server-group allow-list a bot accepts. TeamSpeak servers
+/// rarely have more than a few dozen groups; this only bounds input.
+pub const MAX_CHAT_COMMAND_GROUPS: usize = 64;
+
+impl Default for ChatCommandPolicy {
+    fn default() -> Self {
+        DEFAULT_CHAT_COMMAND_POLICY
+    }
+}
+
+impl ChatCommandPolicy {
+    /// Sorted, de-duplicated group ids; other modes unchanged. Refuses
+    /// group id 0 (not a group) and lists longer than
+    /// [`MAX_CHAT_COMMAND_GROUPS`].
+    pub fn normalized(self) -> Result<Self, String> {
+        match self {
+            ChatCommandPolicy::Groups {
+                mut server_group_ids,
+            } => {
+                server_group_ids.sort_unstable();
+                server_group_ids.dedup();
+                if server_group_ids.contains(&0) {
+                    return Err("server group id 0 is not a group".into());
+                }
+                if server_group_ids.len() > MAX_CHAT_COMMAND_GROUPS {
+                    return Err(format!(
+                        "at most {MAX_CHAT_COMMAND_GROUPS} server groups may be allowed"
+                    ));
+                }
+                Ok(ChatCommandPolicy::Groups { server_group_ids })
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// `GET` / `PUT /api/music-bots/{id}/command-policy` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCommandPolicyResponse {
+    pub bot_id: BotId,
+    pub policy: ChatCommandPolicy,
+    /// `true` when nothing is stored for this bot and `policy` is
+    /// [`DEFAULT_CHAT_COMMAND_POLICY`].
+    pub is_default: bool,
+}
+
 /// One server's summon cap. The key is the bot `serverAddr` string.
 /// Absent from [`SummonCapList`] when nothing is stored for that server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +698,60 @@ fn parse_port(text: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_command_policy_wire_shape() {
+        let cases = [
+            (ChatCommandPolicy::Everyone, r#"{"mode":"everyone"}"#),
+            (ChatCommandPolicy::Registered, r#"{"mode":"registered"}"#),
+            (
+                ChatCommandPolicy::Groups {
+                    server_group_ids: vec![6, 9],
+                },
+                r#"{"mode":"groups","serverGroupIds":[6,9]}"#,
+            ),
+        ];
+        for (policy, json) in cases {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ChatCommandPolicy>(json).unwrap(),
+                policy
+            );
+        }
+        assert_eq!(ChatCommandPolicy::default(), DEFAULT_CHAT_COMMAND_POLICY);
+    }
+
+    #[test]
+    fn chat_command_policy_normalizes_and_bounds_groups() {
+        let p = ChatCommandPolicy::Groups {
+            server_group_ids: vec![9, 6, 9],
+        };
+        assert_eq!(
+            p.normalized().unwrap(),
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![6, 9]
+            }
+        );
+        assert!(
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![0]
+            }
+            .normalized()
+            .is_err()
+        );
+        let too_many = ChatCommandPolicy::Groups {
+            server_group_ids: (1..=(MAX_CHAT_COMMAND_GROUPS as u64 + 1)).collect(),
+        };
+        assert!(too_many.normalized().is_err());
+        // An empty list is a deliberate "chat control off", not an error.
+        assert!(
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![]
+            }
+            .normalized()
+            .is_ok()
+        );
+    }
 
     #[test]
     fn canon_server_addr_ignores_case_and_the_default_port() {

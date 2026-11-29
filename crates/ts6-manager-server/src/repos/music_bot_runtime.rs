@@ -20,6 +20,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use surrealdb::types::SurrealValue;
+use ts6_manager_shared::music_bots::ChatCommandPolicy;
 
 use crate::db::Database;
 
@@ -34,6 +35,51 @@ pub struct MusicBotRuntime {
     pub serverAddr: String,
     pub identityPath: String,
     pub autoConnect: bool,
+    /// Chat-command policy mode (migration 0021). `None` for a row saved
+    /// before command gating; see [`MusicBotRuntime::command_policy`].
+    #[serde(default)]
+    pub commandMode: Option<String>,
+    /// Allowed server group ids when `commandMode` is `groups`.
+    #[serde(default)]
+    pub commandGroups: Option<Vec<i64>>,
+}
+
+impl MusicBotRuntime {
+    /// The stored chat-command policy, or `None` when nothing is stored
+    /// (the bot then runs with `DEFAULT_CHAT_COMMAND_POLICY`).
+    pub fn command_policy(&self) -> Option<ChatCommandPolicy> {
+        match self.commandMode.as_deref()? {
+            "everyone" => Some(ChatCommandPolicy::Everyone),
+            "registered" => Some(ChatCommandPolicy::Registered),
+            "groups" => Some(ChatCommandPolicy::Groups {
+                server_group_ids: self
+                    .commandGroups
+                    .iter()
+                    .flatten()
+                    .filter_map(|id| u64::try_from(*id).ok())
+                    .filter(|id| *id > 0)
+                    .collect(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The two stored columns for a policy.
+fn policy_columns(policy: &ChatCommandPolicy) -> (&'static str, Option<Vec<i64>>) {
+    match policy {
+        ChatCommandPolicy::Everyone => ("everyone", None),
+        ChatCommandPolicy::Registered => ("registered", None),
+        ChatCommandPolicy::Groups { server_group_ids } => (
+            "groups",
+            Some(
+                server_group_ids
+                    .iter()
+                    .filter_map(|id| i64::try_from(*id).ok())
+                    .collect(),
+            ),
+        ),
+    }
 }
 
 const PROJECTION: &str = "
@@ -41,7 +87,9 @@ const PROJECTION: &str = "
     name,
     serverAddr,
     identityPath,
-    autoConnect
+    autoConnect,
+    commandMode,
+    commandGroups
 ";
 
 /// Insert-or-replace one bot's config under its supervisor-minted
@@ -87,6 +135,50 @@ pub async fn list(db: &Database) -> Result<Vec<MusicBotRuntime>> {
     Ok(resp.take(0)?)
 }
 
+/// One bot's row, or `None` when it is not persisted.
+pub async fn get(db: &Database, id: i64) -> Result<Option<MusicBotRuntime>> {
+    let sql = format!("SELECT {PROJECTION} FROM type::record('music_bot_runtime', $id);");
+    let mut resp = db
+        .query(sql)
+        .bind(("id", id))
+        .await
+        .context("music_bot_runtime get query failed")?
+        .check()?;
+    let rows: Vec<MusicBotRuntime> = resp.take(0)?;
+    Ok(rows.into_iter().next())
+}
+
+/// Store a bot's chat-command policy on its existing row. Returns
+/// `false` when the bot has no row (nothing is created).
+pub async fn set_command_policy(
+    db: &Database,
+    id: i64,
+    policy: &ChatCommandPolicy,
+) -> Result<bool> {
+    let (mode, groups) = policy_columns(policy);
+    let sql = "
+        UPDATE type::record('music_bot_runtime', $id)
+            SET commandMode = $mode, commandGroups = $groups
+            RETURN record::id(id) AS id;";
+    let mut resp = db
+        .query(sql)
+        .bind(("id", id))
+        .bind(("mode", mode.to_string()))
+        .bind(("groups", groups))
+        .await
+        .context("music_bot_runtime set_command_policy query failed")?
+        .check()
+        .context("music_bot_runtime set_command_policy reported an error")?;
+    #[derive(Deserialize, SurrealValue)]
+    #[surreal(crate = "surrealdb::types")]
+    struct Updated {
+        #[allow(dead_code)]
+        id: i64,
+    }
+    let updated: Vec<Updated> = resp.take(0)?;
+    Ok(!updated.is_empty())
+}
+
 /// Remove a bot's persisted config so a deleted bot does not come back
 /// on the next boot. A no-op if the row is already gone.
 pub async fn delete(db: &Database, id: i64) -> Result<()> {
@@ -126,6 +218,8 @@ mod tests {
                     serverAddr: "ts.example.net:9987".into(),
                     identityPath: "/data/id/bot-1".into(),
                     autoConnect: true,
+                    commandMode: None,
+                    commandGroups: None,
                 },
                 MusicBotRuntime {
                     id: 2,
@@ -133,6 +227,8 @@ mod tests {
                     serverAddr: "10.0.0.5:9987".into(),
                     identityPath: "/data/id/bot-2".into(),
                     autoConnect: false,
+                    commandMode: None,
+                    commandGroups: None,
                 },
             ],
         );
@@ -154,6 +250,44 @@ mod tests {
         assert_eq!(rows.len(), 1, "same id must not create a second row");
         assert_eq!(rows[0].name, "Renamed");
         assert!(!rows[0].autoConnect);
+    }
+
+    #[tokio::test]
+    async fn command_policy_round_trips_and_defaults_when_unset() {
+        let db = connect_in_memory().await.expect("connect");
+        crate::db::migrations::run(&db).await.expect("migrations");
+
+        upsert(&db, 4, "DJ", "h:9987", "/data/id/bot-4", true)
+            .await
+            .expect("upsert");
+        let row = get(&db, 4).await.expect("get").expect("row");
+        assert_eq!(row.command_policy(), None, "a fresh row stores no policy");
+
+        for policy in [
+            ChatCommandPolicy::Everyone,
+            ChatCommandPolicy::Registered,
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![6, 9],
+            },
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![],
+            },
+        ] {
+            assert!(set_command_policy(&db, 4, &policy).await.expect("set"));
+            let row = get(&db, 4).await.expect("get").expect("row");
+            assert_eq!(row.command_policy(), Some(policy.clone()));
+            // `list` (boot rehydration) sees the same value.
+            let listed = list(&db).await.expect("list");
+            assert_eq!(listed[0].command_policy(), Some(policy));
+        }
+
+        // A bot without a row is reported, not created.
+        assert!(
+            !set_command_policy(&db, 99, &ChatCommandPolicy::Everyone)
+                .await
+                .expect("set missing")
+        );
+        assert!(get(&db, 99).await.expect("get").is_none());
     }
 
     #[tokio::test]

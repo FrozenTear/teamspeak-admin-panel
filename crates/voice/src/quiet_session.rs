@@ -38,6 +38,7 @@ use music_bot_audio::VolumeHandle;
 
 use crate::audio::{self, ActiveAudio, AudioMsg, SendTimingMonitor};
 use crate::chat::{ParsedCommand, parse as parse_chat};
+use crate::perms::{Caller, Denial};
 use crate::summon::{
     Heard, Homeward, ListedClient, LiveQuiet, Seat, SessionCmd, SlotLaunch, SummonDirector,
     cold_audio_source, discard_quiet_identity, is_summon_line, mint_quiet_identity,
@@ -72,6 +73,9 @@ pub(crate) enum Outcome {
     NoHome,
     OverLimit,
     HomeRefused(String),
+    /// The caller may not control the music bots on this server. They
+    /// were told why in a private message.
+    NotAllowed,
 }
 
 impl Outcome {
@@ -101,6 +105,12 @@ impl std::fmt::Display for Outcome {
             Outcome::SendFailed(err) => write!(f, "send_audio failed: {err}"),
             Outcome::NoHome => write!(f, "no home channel is picked"),
             Outcome::OverLimit => write!(f, "the server is over its limit of summon clients"),
+            Outcome::NotAllowed => {
+                write!(
+                    f,
+                    "the caller may not control the music bots on this server"
+                )
+            }
             Outcome::HomeRefused(err) => {
                 write!(f, "the server refused the move to the home channel: {err}")
             }
@@ -249,6 +259,19 @@ impl Session<'_> {
             Seat::SavedBot => return Ok(Outcome::SavedBotChannel),
             Seat::Gone => return Ok(Outcome::Stopped),
         };
+        // Summoning is a control command. Every way a summon line reaches
+        // the director (panel copy, private message, poke, server chat,
+        // home-channel chat) ends here, and this client's own list has
+        // the caller's server groups now, so one check covers them all.
+        let caller_info = con
+            .get_state()
+            .ok()
+            .and_then(|book| Caller::from_book(book, caller));
+        if let Err(denial) = director.summon_access(server, caller_info.as_ref()) {
+            info!(%server, summon, caller, ?denial, "summon refused by the chat command policy");
+            send_private(con, caller, &denial.reply("play"));
+            return Ok(Outcome::NotAllowed);
+        }
         if own_channel(con) != Some(channel) {
             let handle = move_to(con, channel)?;
             if let Moved::Refused(err) = wait_moved(con, handle, channel).await? {
@@ -280,12 +303,35 @@ impl Session<'_> {
                     }
                 }
                 cmd = cmds.recv() => match cmd {
-                    Some(SessionCmd::Play(arg)) => {
-                        hold.clear_for_new_song();
-                        if let Err(err) =
-                            play(live, &arg, con, &mut current, &mut frames, &volume).await
-                        {
-                            break Outcome::ResolveFailed(err);
+                    Some(SessionCmd::Play { caller: invoker, request }) => {
+                        // Handed over from outside this channel, so
+                        // `react` never gated it. Same check as channel
+                        // chat, against the live policy.
+                        let gate = gate_handed_play(
+                            || {
+                                con.get_state()
+                                    .ok()
+                                    .and_then(|book| Caller::from_book(book, invoker))
+                            },
+                            |who| director.summon_access(server, who),
+                        );
+                        match gate {
+                            Err(reply) => {
+                                info!(
+                                    %server, summon, caller = invoker,
+                                    "handed-over play refused by the chat command policy"
+                                );
+                                send_private(con, invoker, &reply);
+                            }
+                            Ok(()) => {
+                                hold.clear_for_new_song();
+                                if let Err(err) =
+                                    play(live, &request, con, &mut current, &mut frames, &volume)
+                                        .await
+                                {
+                                    break Outcome::ResolveFailed(err);
+                                }
+                            }
                         }
                     }
                     // Sent only to a client that waits at home.
@@ -297,6 +343,7 @@ impl Session<'_> {
                         for step in react(director, server, summon, own, channel, con, &item) {
                             match step {
                                 React::Stay => {}
+                                React::Say(text) => crate::chat::send_reply(con, &text),
                                 React::Pause => hold.apply(&current, true),
                                 React::Resume => hold.apply(&current, false),
                                 React::Volume(percent) => {
@@ -383,7 +430,7 @@ impl Session<'_> {
                     Some(SessionCmd::Serve(caller)) => return Waited::Serve(caller),
                     Some(SessionCmd::Home) => return Waited::Rehome,
                     // A song for the channel it played in before.
-                    Some(SessionCmd::Play(_)) => {}
+                    Some(SessionCmd::Play { .. }) => {}
                     Some(SessionCmd::Stop) | None => return Waited::Leave(Outcome::Stopped),
                 },
                 ev = async { con.events().next().await } => match ev {
@@ -608,6 +655,8 @@ enum React {
     Volume(u8),
     /// It stops playing for the caller, for this reason.
     Done(Outcome),
+    /// Answer in the channel: `!help`, or why a command was refused.
+    Say(String),
 }
 
 #[cfg(test)]
@@ -654,6 +703,15 @@ fn react(
                         director.hear(server, invoker.id.0, message, Heard::Crossing);
                     }
                     line => {
+                        let line = gate_line(
+                            line,
+                            || {
+                                con.get_state()
+                                    .ok()
+                                    .and_then(|book| Caller::from_book(book, invoker.id.0))
+                            },
+                            |caller| director.summon_access(server, caller),
+                        );
                         if let Some(outcome) = note_command(&mut batch, line) {
                             return end_batch(batch, outcome);
                         }
@@ -736,6 +794,10 @@ enum Line {
     Resume,
     /// `!vol N` typed in this client's channel, N from 0 to 100.
     Volume(u8),
+    /// `!help` typed in this client's channel.
+    Help,
+    /// A reply to send in the channel instead of acting on the line.
+    Say(String),
     /// A summon line sent as server chat, a private message, or a poke.
     /// The director decides where it goes.
     Crossing,
@@ -751,6 +813,7 @@ fn line_for(target: MessageTarget, message: &str) -> Line {
             Ok(ParsedCommand::Pause) => Line::Pause,
             Ok(ParsedCommand::Resume) => Line::Resume,
             Ok(ParsedCommand::Volume(percent)) => Line::Volume(percent),
+            Ok(ParsedCommand::Help) => Line::Help,
             _ => Line::Ignore,
         },
         MessageTarget::Server | MessageTarget::Client(_) | MessageTarget::Poke(_) => {
@@ -773,7 +836,81 @@ fn command_react(line: Line) -> React {
         Line::Pause => React::Pause,
         Line::Resume => React::Resume,
         Line::Volume(percent) => React::Volume(percent),
-        Line::Crossing | Line::Ignore => React::Stay,
+        Line::Say(text) => React::Say(text),
+        // `gate_line` turns `!help` into a `Say`; an ungated one is quiet.
+        Line::Help | Line::Crossing | Line::Ignore => React::Stay,
+    }
+}
+
+/// Apply the server's chat-command policy to a line typed in a summon
+/// client's channel. Control lines (songs, stop, pause, resume, volume)
+/// from a caller the server's saved bots would not obey become a reply
+/// that says why; `!help` becomes the list this caller may use. Other
+/// lines pass through. The caller lookup and the policy check only run
+/// for those lines.
+///
+/// `caller` reads the invoker off this client's book (`None`: not on the
+/// list); `access` is [`SummonDirector::summon_access`].
+fn gate_line(
+    line: Line,
+    caller: impl FnOnce() -> Option<Caller>,
+    access: impl FnOnce(Option<&Caller>) -> Result<(), Denial>,
+) -> Line {
+    let verb = match &line {
+        Line::Song(_) => "play",
+        Line::Stop => "stop",
+        Line::Pause => "pause",
+        Line::Resume => "resume",
+        Line::Volume(_) => "vol",
+        Line::Help => "help",
+        Line::Say(_) | Line::Crossing | Line::Ignore => return line,
+    };
+    let caller = caller();
+    let access = access(caller.as_ref());
+    match (line, access) {
+        (Line::Help, access) => Line::Say(summon_help(&access)),
+        (line, Ok(())) => line,
+        (_, Err(denial)) => Line::Say(denial.reply(verb)),
+    }
+}
+
+/// A `!play` another member of this client's channel sent from outside
+/// it (private message, poke, server chat), handed over by
+/// [`SummonDirector::hear`]. It never passes [`gate_line`], so it is
+/// checked here against the live policy. `Err` is the refusal to send the
+/// invoker privately.
+fn gate_handed_play(
+    caller: impl FnOnce() -> Option<Caller>,
+    access: impl FnOnce(Option<&Caller>) -> Result<(), Denial>,
+) -> Result<(), String> {
+    let caller = caller();
+    access(caller.as_ref()).map_err(|denial| denial.reply("play"))
+}
+
+/// `!help` in a summon client's channel.
+fn summon_help(access: &Result<(), Denial>) -> String {
+    match access {
+        Ok(()) => "commands here: !help, !play <link | yt: search>, !radio <link>, \
+!pause, !resume, !vol <0-100>, !stop"
+            .to_string(),
+        Err(denial) => format!(
+            "commands here: !help. Control commands are not available to you: {}",
+            denial.reason()
+        ),
+    }
+}
+
+/// Best-effort private message to `client`. Logged, never fatal.
+fn send_private(con: &mut Connection, client: u16, line: &str) {
+    let cmd = match con.get_state() {
+        Ok(book) => book.send_message(MessageTarget::Client(ClientId(client)), line),
+        Err(err) => {
+            warn!(?err, "no book available for a private reply");
+            return;
+        }
+    };
+    if let Err(err) = cmd.send(con) {
+        warn!(?err, client, "private reply send failed");
     }
 }
 
@@ -794,7 +931,7 @@ fn note_command(batch: &mut Vec<React>, line: Line) -> Option<Outcome> {
         React::Done(outcome) => Some(outcome),
         React::Stay => None,
         React::Play(arg) => {
-            batch.retain(|react| matches!(react, React::Volume(_)));
+            batch.retain(|react| matches!(react, React::Volume(_) | React::Say(_)));
             batch.push(React::Play(arg));
             None
         }
@@ -808,7 +945,7 @@ fn note_command(batch: &mut Vec<React>, line: Line) -> Option<Outcome> {
 /// End a batch with `outcome`. Pending volumes still apply, ahead of
 /// the `Done`; the songs, pauses and resumes in the batch are dropped.
 fn end_batch(mut batch: Vec<React>, outcome: Outcome) -> Vec<React> {
-    batch.retain(|react| matches!(react, React::Volume(_)));
+    batch.retain(|react| matches!(react, React::Volume(_) | React::Say(_)));
     batch.push(React::Done(outcome));
     batch
 }
@@ -1090,6 +1227,142 @@ mod tests {
         assert_eq!(line_for(MessageTarget::Channel, "hello"), Line::Ignore);
     }
 
+    fn guest() -> Option<Caller> {
+        Some(Caller {
+            server_groups: [8].into_iter().collect(),
+            guest_group: 8,
+        })
+    }
+
+    #[test]
+    fn a_refused_caller_gets_a_reply_instead_of_the_command() {
+        let refuse = |_: Option<&Caller>| Err(Denial::GuestOnly);
+        for (line, verb) in [
+            ("!play yt:x", "play"),
+            ("!radio https://r.example", "play"),
+            ("!stop", "stop"),
+            ("!pause", "pause"),
+            ("!resume", "resume"),
+            ("!vol 3", "vol"),
+        ] {
+            let gated = gate_line(line_for(MessageTarget::Channel, line), guest, refuse);
+            let Line::Say(text) = &gated else {
+                panic!("{line} -> {gated:?}");
+            };
+            assert!(text.starts_with(&format!("Refused !{verb}:")), "{text}");
+            // A refusal stays in the channel: not Done, not a song.
+            let react = command_react(gated);
+            assert!(!react.leaves_the_channel(), "{line}");
+            assert!(matches!(react, React::Say(_)), "{line}");
+        }
+    }
+
+    /// Review finding on #112: a guest in a channel that already has a
+    /// summon client could PM or poke it `!play …` and replace the song,
+    /// because the hand-over skipped the policy. It is checked now, and a
+    /// policy tightened while the client plays applies to the next line.
+    #[test]
+    fn a_handed_over_play_is_checked_against_the_live_policy() {
+        use crate::perms::{ChatCommandPolicy, policy_cell};
+
+        let director = SummonDirector::new(std::env::temp_dir().join("handed-play-identities"));
+        let server = "voice.example:9987";
+        let cell = policy_cell(ChatCommandPolicy::Registered);
+        director.register_policy(server, 1, cell.clone());
+        let member = || {
+            Some(Caller {
+                server_groups: [7].into_iter().collect(),
+                guest_group: 8,
+            })
+        };
+        let access = |who: Option<&Caller>| director.summon_access(server, who);
+
+        let refused = gate_handed_play(guest, access).unwrap_err();
+        assert!(refused.starts_with("Refused !play:"), "{refused}");
+        assert!(refused.contains("guests"), "{refused}");
+        assert_eq!(gate_handed_play(member, access), Ok(()));
+        assert!(
+            gate_handed_play(|| None, access).is_err(),
+            "an invoker this client cannot see is refused"
+        );
+
+        *cell.write().unwrap() = ChatCommandPolicy::Groups {
+            server_group_ids: vec![6],
+        };
+        let refused = gate_handed_play(member, access).unwrap_err();
+        assert!(refused.contains("#6"), "{refused}");
+    }
+
+    #[test]
+    fn an_allowed_caller_keeps_the_command() {
+        let allow = |_: Option<&Caller>| Ok(());
+        assert_eq!(
+            gate_line(line_for(MessageTarget::Channel, "!vol 3"), guest, allow),
+            Line::Volume(3)
+        );
+        assert_eq!(
+            gate_line(line_for(MessageTarget::Channel, "!stop"), guest, allow),
+            Line::Stop
+        );
+    }
+
+    #[test]
+    fn non_command_lines_skip_the_lookup() {
+        let lookup = || -> Option<Caller> { panic!("no lookup for a non-command line") };
+        let check = |_: Option<&Caller>| -> Result<(), Denial> { panic!("no policy check") };
+        for line in ["hello", "!np", "!queue"] {
+            assert_eq!(
+                gate_line(line_for(MessageTarget::Channel, line), lookup, check),
+                Line::Ignore
+            );
+        }
+        assert_eq!(
+            gate_line(
+                line_for(MessageTarget::Client(ClientId(4)), "!play x"),
+                lookup,
+                check
+            ),
+            Line::Crossing,
+            "a crossing line is checked when its summon client is seated"
+        );
+    }
+
+    #[test]
+    fn help_in_a_summon_channel_answers_per_caller() {
+        let Line::Say(open) = gate_line(
+            line_for(MessageTarget::Channel, "!help"),
+            guest,
+            |_: Option<&Caller>| Ok(()),
+        ) else {
+            panic!("help must answer");
+        };
+        assert!(open.contains("!vol"), "{open}");
+        let Line::Say(shut) = gate_line(
+            line_for(MessageTarget::Channel, "!HELP"),
+            guest,
+            |_: Option<&Caller>| Err(Denial::GuestOnly),
+        ) else {
+            panic!("help must answer");
+        };
+        assert!(!shut.contains("!vol"), "{shut}");
+        assert!(shut.contains("guests"), "{shut}");
+    }
+
+    #[test]
+    fn a_refusal_in_a_batch_survives_a_later_song_and_stop() {
+        let mut batch = Vec::new();
+        let refused = gate_line(
+            line_for(MessageTarget::Channel, "!vol 3"),
+            guest,
+            |_: Option<&Caller>| Err(Denial::GuestOnly),
+        );
+        assert!(note_command(&mut batch, refused).is_none());
+        assert!(note_command(&mut batch, Line::Song("x".into())).is_none());
+        assert!(matches!(batch.first(), Some(React::Say(_))), "{batch:?}");
+        let ended = end_batch(batch, Outcome::StopCommand);
+        assert!(matches!(ended.first(), Some(React::Say(_))), "{ended:?}");
+    }
+
     #[test]
     fn pause_and_resume_do_not_end_playback_or_start_a_song() {
         for line in ["!pause", "!resume", "!unpause"] {
@@ -1182,7 +1455,7 @@ mod tests {
         let mut started = None;
         for step in batch {
             match step {
-                React::Stay => {}
+                React::Stay | React::Say(_) => {}
                 React::Pause => hold.apply(&current, true),
                 React::Resume => hold.apply(&current, false),
                 React::Volume(percent) => set_volume(&volume, percent, "ts.example", 1, 1),

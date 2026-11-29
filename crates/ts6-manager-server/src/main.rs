@@ -10,6 +10,8 @@
 // `default = ["server"]`.
 
 #[cfg(feature = "server")]
+mod activity;
+#[cfg(feature = "server")]
 mod app_state;
 #[cfg(feature = "server")]
 mod audit;
@@ -39,6 +41,8 @@ mod repos;
 #[cfg(feature = "server")]
 mod routes;
 #[cfg(feature = "server")]
+mod shutdown;
+#[cfg(feature = "server")]
 mod sshbridge;
 mod ui;
 #[cfg(feature = "server")]
@@ -62,6 +66,7 @@ mod server_entry {
     use anyhow::Context;
     use axum::{Json, Router, routing::get};
     use dioxus_server::{DioxusRouterExt, ServeConfig};
+    use std::future::IntoFuture;
     use std::net::SocketAddr;
     use ts6_manager_shared::health::{Health, HealthStatus};
 
@@ -181,8 +186,27 @@ mod server_entry {
         // `app_setting:admin_audit_retention_days` row exists.
         crate::audit::retention::spawn_sweep(database.clone());
 
+        // Graceful shutdown (see `crate::shutdown`). Signal handlers go in
+        // first so a SIGTERM during boot is not the default kill. Anything
+        // that must run before exit registers a hook on `shutdown`:
+        // `shutdown.after_drain(name, timeout, || async { .. })` for work
+        // that has to see the last requests (flushing buffered writes),
+        // `shutdown.on_signal(..)` for slow independent teardown.
+        let shutdown = crate::shutdown::Shutdown::new();
+        crate::shutdown::listen_for_signals(shutdown.clone())?;
+
         let serve_cfg = ServeConfig::new();
         let state = app_state::AppState::from_config(&cfg, database.clone());
+
+        // Coalesced `lastSeenAt` / `lastLoginAt` writes (load-test §4.4,
+        // §4.9): handlers record into memory and this task writes them in
+        // one transaction per `ACTIVITY_FLUSH_INTERVAL`. The final flush
+        // is an after-drain shutdown hook, so updates recorded by the last
+        // in-flight requests are written before exit.
+        state.activity.spawn_flusher(database.clone());
+        state
+            .activity
+            .flush_on_shutdown(&shutdown, database.clone());
 
         // PURA-223 — if a previous run uploaded a cookie via the UI, the
         // path was persisted to `app_setting:yt_cookie_path`. Prefer that
@@ -212,6 +236,16 @@ mod server_entry {
             // itself from its own `MUSIC_DIR`.
             music_bot::install_music_dir(state.music_dir.clone());
             music_bot::warm_resolver();
+            // The bots and summon clients live in this process: disconnect
+            // them on the signal, in parallel with the HTTP drain, and
+            // stop the yt-dlp resolver once nothing can ask it for a song.
+            let music = state.music_bots.supervisor.clone();
+            shutdown.on_signal("music-clients", MUSIC_CLIENTS_STOP, move || async move {
+                let _ = music.shutdown_local_clients(MUSIC_PER_CLIENT).await;
+            });
+            shutdown.after_drain("yt-resolver", RESOLVER_STOP, || {
+                music_bot::shutdown_resolver(RESOLVER_STOP)
+            });
             state.music_bots.supervisor.enable_local_quiet_sessions(
                 state.data_dir.join("quiet-identities"),
                 state.yt_cookie.clone(),
@@ -270,12 +304,16 @@ mod server_entry {
                     let id = music_bot::BotId(row.id as u64);
                     let summon_cap = summon_cap_for_bot(&summon_caps, &row.serverAddr);
                     let summon_home = summon_home_for_bot(&summon_caps, &row.serverAddr);
+                    // No stored policy (a row saved before command gating)
+                    // runs with `DEFAULT_CHAT_COMMAND_POLICY`.
+                    let command_policy = row.command_policy().unwrap_or_default();
                     let config = music_bot::BotConfig::new(
                         row.name,
                         std::path::PathBuf::from(row.identityPath),
                     )
                     .with_server_addr(row.serverAddr)
-                    .with_auto_connect(row.autoConnect);
+                    .with_auto_connect(row.autoConnect)
+                    .with_command_policy(command_policy);
                     match state
                         .music_bots
                         .supervisor
@@ -584,13 +622,23 @@ mod server_entry {
         // `TRUSTED_PROXY_HOPS=0`, and as the fallback when XFF is missing
         // / malformed at higher hop counts.
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(
+        let serve = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .await?;
+        .with_graceful_shutdown(shutdown.token().cancelled_owned())
+        .into_future();
+        shutdown.run(serve).await?;
         Ok(())
     }
+
+    /// Longest wait for one music bot or summon client to send its
+    /// TeamSpeak disconnect. They all run at once.
+    const MUSIC_PER_CLIENT: std::time::Duration = std::time::Duration::from_secs(3);
+    /// Bound on the whole `music-clients` hook (per-client wait plus slack).
+    const MUSIC_CLIENTS_STOP: std::time::Duration = std::time::Duration::from_millis(3_500);
+    /// Longest wait for the yt-dlp resolver to stop and remove its files.
+    const RESOLVER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// The cap row is stored under the canonical address. A bot row keeps
     /// the address as it was typed. Rehydrate matches those by the socket,

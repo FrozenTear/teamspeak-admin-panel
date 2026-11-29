@@ -57,6 +57,7 @@ server = [
     "dep:tiny-skia",
     "dep:music-bot",
     "dep:tokio-stream",
+    "dep:tokio-util",
     "dep:cron",
 ]
 web = ["dioxus/web"]
@@ -152,6 +153,9 @@ music-bot = { path = "../voice", optional = true }
 # the axum SSE response can consume directly. Server-only — no WASM
 # build path opens an SSE listener.
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"], optional = true }
+# Graceful shutdown: `CancellationToken` for the shutdown hook registry
+# (`src/shutdown.rs`). Already in the lockfile through axum/hyper.
+tokio-util = { version = "0.7", default-features = false, optional = true }
 
 # PURA-241 v1.1 flow engine — cron-expression parser + next-tick iterator
 # for the `Trigger::Cron` source. Server-only; the WASM build never runs

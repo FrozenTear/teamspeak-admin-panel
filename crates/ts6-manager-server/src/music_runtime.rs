@@ -296,6 +296,21 @@ impl MusicBotFront {
         matches!(self.inner, FrontInner::Remote(_))
     }
 
+    /// Graceful exit. In-process: every saved bot and summon client this
+    /// process runs sends a proper TeamSpeak disconnect, all at once, each
+    /// bounded by `per_client`. Remote (`MUSIC_RUNTIME_URL`): nothing, and
+    /// `None`. The music process owns those clients, and a panel restart
+    /// must not take them off the server.
+    pub async fn shutdown_local_clients(
+        &self,
+        per_client: Duration,
+    ) -> Option<music_bot::ShutdownSummary> {
+        match &self.inner {
+            FrontInner::Local(supervisor) => Some(supervisor.shutdown_all(per_client).await),
+            FrontInner::Remote(_) => None,
+        }
+    }
+
     pub async fn next_id_hint(&self) -> Result<u64, MusicRuntimeError> {
         Ok(self.list().await?.iter().map(|i| i.id.0).max().unwrap_or(0) + 1)
     }
@@ -1743,6 +1758,61 @@ mod tests {
     use music_bot::{BotConfig, BotEvent, BotId, BotInfo};
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::BroadcastStream;
+
+    /// Graceful exit: the panel disconnects bots it runs itself, and never
+    /// the music process's bots. A panel restart must leave those online.
+    #[tokio::test]
+    async fn graceful_exit_stops_local_bots_and_leaves_remote_ones() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote_state = music_bot::runtime_http::RuntimeState::new();
+        let remote_supervisor = Arc::clone(&remote_state.supervisor);
+        let app = music_bot::runtime_http::router(remote_state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let idle = |name: &str| {
+            BotConfig::new(name, std::env::temp_dir().join(format!("{name}.identity")))
+                .with_auto_connect(false)
+        };
+
+        let remote = MusicBotFront::remote(format!("http://{addr}"));
+        assert!(remote.wait_until_healthy(20).await);
+        remote
+            .spawn(
+                idle("graceful-remote"),
+                Arc::new(RwLock::new(None)),
+                Arc::new(RwLock::new(None)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            remote.shutdown_local_clients(Duration::from_secs(1)).await,
+            None
+        );
+        assert_eq!(
+            remote_supervisor.list().await.len(),
+            1,
+            "remote bot was stopped"
+        );
+
+        let local = MusicBotFront::local(Arc::new(BotSupervisor::new()));
+        local
+            .spawn(
+                idle("graceful-local"),
+                Arc::new(RwLock::new(None)),
+                Arc::new(RwLock::new(None)),
+            )
+            .await
+            .unwrap();
+        let summary = local
+            .shutdown_local_clients(Duration::from_secs(3))
+            .await
+            .expect("local front reports a summary");
+        assert_eq!((summary.bots, summary.bots_clean), (1, 1));
+        assert!(local.list().await.unwrap().is_empty());
+        remote_supervisor.shutdown_all(Duration::from_secs(3)).await;
+    }
 
     #[tokio::test]
     async fn remote_front_roundtrip_does_not_own_a_local_send_loop() {

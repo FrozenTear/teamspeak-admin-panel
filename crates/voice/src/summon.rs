@@ -68,6 +68,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::chat::{ParsedCommand, parse as parse_chat};
 use crate::command::AudioSource;
+use crate::perms::{Caller, Denial, PolicyCell, may_control_any, read_policy};
 
 /// Largest cap the music process will accept. A larger value is refused
 /// so it is not stored. This is not a default.
@@ -142,8 +143,11 @@ pub enum Heard {
 /// What a connected summon client is told to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCmd {
-    /// Replace the song with this request.
-    Play(String),
+    /// Replace the song with `request`. Handed over from outside the
+    /// channel (private message, poke, server chat) by `caller`, who is
+    /// in the channel this client plays in. The session checks `caller`
+    /// against the live chat command policy before it plays.
+    Play { caller: u16, request: String },
     /// A waiting client was picked for this caller. The song is handed
     /// over by [`SummonDirector::seat`].
     Serve(u16),
@@ -311,6 +315,11 @@ struct SummonState {
     /// apart from the pools so it does not depend on summon being armed,
     /// and it stays for the life of the process.
     volumes: BTreeMap<String, VolumeHandle>,
+    /// Each saved bot's live chat-command policy, per server, keyed like
+    /// `volumes`. A summon client obeys a caller any of these admits:
+    /// summoning is a control command, and so is everything typed in a
+    /// summon client's channel.
+    policies: BTreeMap<String, BTreeMap<u64, PolicyCell>>,
 }
 
 /// Summon clients a server may hold at once for a stored cap. Zero means
@@ -332,6 +341,14 @@ fn live_director() -> Option<SummonDirector> {
 }
 
 static LIVE_DIRECTOR: Mutex<Option<SummonDirector>> = Mutex::new(None);
+
+/// The server refused a saved bot's handshake as banned or flooding. The
+/// block is per host, so summon connects to that server hold back too.
+pub(crate) fn saved_bot_flood_refusal(server: &str) {
+    if let Some(director) = live_director() {
+        director.note_flood_refusal(server);
+    }
+}
 
 /// A saved bot heard a summon line as a private message, a poke, or
 /// server chat. The caller is not in that bot's channel.
@@ -355,6 +372,20 @@ pub(crate) fn saved_bot_claims_line(server: &str, caller: u16, line: &str) {
 pub struct SummonDirector {
     inner: Arc<Mutex<SummonState>>,
     live: Arc<Mutex<Option<LiveQuiet>>>,
+    /// Running summon sessions, so [`Self::shutdown`] can wait for their
+    /// disconnects. Finished ones are pruned on each launch.
+    sessions: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Set by [`Self::shutdown`]: nothing new launches after it.
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What [`SummonDirector::shutdown`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SummonShutdown {
+    /// Sessions that were still running.
+    pub total: usize,
+    /// Sessions that ended (disconnect sent) within the timeout.
+    pub clean: usize,
 }
 
 pub(crate) struct SlotLaunch {
@@ -376,9 +407,67 @@ impl SummonDirector {
                 next_summon: 1,
                 servers: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                policies: BTreeMap::new(),
             })),
             live: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(Mutex::new(Vec::new())),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Stop every summon client for a graceful exit. Nothing launches
+    /// after this. Clients waiting for a connect slot stop at once;
+    /// connected ones leave their channel with a proper disconnect. Waits
+    /// for all of them at once, each at most `per_client`. A session
+    /// still in its handshake when the time runs out is dropped without a
+    /// disconnect packet, as a Shutdown during a saved bot's handshake is.
+    pub async fn shutdown(&self, per_client: Duration) -> SummonShutdown {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut state = self.lock();
+            for pool in state.servers.values_mut() {
+                pool.clients.clear();
+                for summon in std::mem::take(&mut pool.summons) {
+                    let _ = summon.stop.send(true);
+                    let _ = summon.cmds.send(SessionCmd::Stop);
+                }
+            }
+        }
+        let sessions: Vec<_> = std::mem::take(&mut *self.sessions_lock())
+            .into_iter()
+            .filter(|h| !h.is_finished())
+            .collect();
+        let total = sessions.len();
+        let ended = futures::future::join_all(
+            sessions
+                .into_iter()
+                .map(|h| async move { tokio::time::timeout(per_client, h).await.is_ok() }),
+        )
+        .await;
+        let clean = ended.into_iter().filter(|ok| *ok).count();
+        if clean < total {
+            tracing::warn!(
+                total,
+                clean,
+                ?per_client,
+                "summon clients did not all disconnect in time"
+            );
+        }
+        SummonShutdown { total, clean }
+    }
+
+    fn sessions_lock(&self) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
+        self.sessions.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closing_for_tests(&self) -> bool {
+        self.is_closing()
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The output-gain handle a saved bot on `server` uses. The first
@@ -403,6 +492,30 @@ impl SummonDirector {
     /// [`Self::server_volume`].
     pub(crate) fn volume_for(&self, server: &str) -> Option<VolumeHandle> {
         self.lock().volumes.get(&canon_server_addr(server)).cloned()
+    }
+
+    /// Track a saved bot's live chat-command policy for `server`. The
+    /// supervisor registers it when the bot is spawned; a later write to
+    /// the cell applies to this server's summon clients at once.
+    pub(crate) fn register_policy(&self, server: &str, bot_id: u64, policy: PolicyCell) {
+        self.lock()
+            .policies
+            .entry(canon_server_addr(server))
+            .or_default()
+            .insert(bot_id, policy);
+    }
+
+    /// May `caller` summon, or drive a summon client, on `server`? Yes
+    /// when any saved bot on that server would let them use its control
+    /// commands. See [`may_control_any`].
+    pub fn summon_access(&self, server: &str, caller: Option<&Caller>) -> Result<(), Denial> {
+        let policies: Vec<_> = self
+            .lock()
+            .policies
+            .get(&canon_server_addr(server))
+            .map(|cells| cells.values().map(read_policy).collect())
+            .unwrap_or_default();
+        may_control_any(&policies, caller)
     }
 
     /// Remember a saved bot. `cap` is the number carried on this push.
@@ -450,7 +563,11 @@ impl SummonDirector {
     /// and stops that server's summon clients. The stored cap is left in
     /// place.
     pub fn forget_saved(&self, server: &str, bot_id: u64) {
-        self.lock().forget_saved(server, bot_id);
+        let mut state = self.lock();
+        if let Some(cells) = state.policies.get_mut(&canon_server_addr(server)) {
+            cells.remove(&bot_id);
+        }
+        state.forget_saved(server, bot_id);
     }
 
     /// A summon line one of our clients heard, or the panel delivered.
@@ -718,13 +835,16 @@ impl SummonDirector {
         let Some(live) = live else {
             return;
         };
+        if self.is_closing() {
+            return;
+        }
         let launches = self.lock().claim_unlaunched();
         for launch in launches {
             let director = self.clone();
             let live = live.clone();
             let server = launch.server.clone();
             let summon = launch.summon;
-            crate::runtime::voice_runtime().spawn(async move {
+            let session = crate::runtime::voice_runtime().spawn(async move {
                 match crate::quiet_session::run(director, launch, live).await {
                     Ok(outcome) => {
                         tracing::info!(%server, summon, %outcome, "summon client left");
@@ -742,6 +862,9 @@ impl SummonDirector {
                     }
                 }
             });
+            let mut sessions = self.sessions_lock();
+            sessions.retain(|h| !h.is_finished());
+            sessions.push(session);
         }
     }
 }
@@ -941,7 +1064,10 @@ impl SummonState {
             // That channel already has a summon client. It heard channel
             // chat itself; anything else is handed to it.
             if heard == Heard::Crossing {
-                let _ = there.cmds.send(SessionCmd::Play(arg));
+                let _ = there.cmds.send(SessionCmd::Play {
+                    caller,
+                    request: arg,
+                });
             }
             return;
         }
@@ -1541,9 +1667,14 @@ mod tests {
         // Someone else in that channel, by private message.
         director.hear(SERVER, 11, "!play yt:next one", Heard::Crossing);
         assert_eq!(director.quiet_count(SERVER), 1);
+        // Handed over with who sent it: the seated client checks that
+        // person against the policy before it plays (quiet_session).
         assert_eq!(
             launch.cmds.try_recv().unwrap(),
-            SessionCmd::Play("yt:next one".into())
+            SessionCmd::Play {
+                caller: 11,
+                request: "yt:next one".into()
+            }
         );
         // The panel's copy of channel chat there: the client heard it.
         director.hear(SERVER, 11, "!play yt:third", Heard::Panel);
@@ -1575,6 +1706,44 @@ mod tests {
             director.hear(SERVER, 10, line, Heard::Crossing);
         }
         assert_eq!(director.quiet_count(SERVER), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_every_summon_and_launches_nothing_after() {
+        let director = armed(2);
+        director.hear(SERVER, 10, PLAY, Heard::Crossing);
+        let id = only_summon(&director);
+        let summary = director.shutdown(Duration::from_millis(200)).await;
+        // Not live in this test: nothing was launched, so nothing to wait on.
+        assert_eq!(summary, SummonShutdown { total: 0, clean: 0 });
+        assert_eq!(director.quiet_count(SERVER), 0);
+        assert_eq!(director.seat(SERVER, id, 42, false), Seat::Gone);
+        assert!(director.is_closing());
+    }
+
+    /// Sessions are awaited together, each bounded: one that ends counts as
+    /// clean, one that hangs is given up on after `per_client`, and the
+    /// whole call takes about `per_client`, not the sum.
+    #[tokio::test]
+    async fn shutdown_waits_for_sessions_with_a_per_client_bound() {
+        let director = director();
+        {
+            let mut sessions = director.sessions_lock();
+            sessions.push(tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }));
+            for _ in 0..3 {
+                sessions.push(tokio::spawn(std::future::pending::<()>()));
+            }
+        }
+        let started = std::time::Instant::now();
+        let summary = director.shutdown(Duration::from_millis(300)).await;
+        assert_eq!(summary, SummonShutdown { total: 4, clean: 1 });
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

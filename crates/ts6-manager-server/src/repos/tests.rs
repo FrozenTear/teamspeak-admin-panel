@@ -399,7 +399,9 @@ async fn user_set_password_hash_and_mark_login_persist() {
     let after = users::find_by_id(&db, user.id).await.unwrap().unwrap();
     assert_eq!(after.passwordHash, "new-hash");
 
-    users::mark_login(&db, user.id).await.unwrap();
+    crate::repos::activity::write_batch(&db, &[], &[(user.id, chrono::Utc::now())])
+        .await
+        .unwrap();
     let after_login = users::find_by_id(&db, user.id).await.unwrap().unwrap();
     assert!(after_login.lastLoginAt.is_some());
 }

@@ -19,8 +19,10 @@
 //!    - Sends a single short channel-chat reply so the operator sees the
 //!      command was acknowledged.
 //!
-//! Permission model is intentionally permissive — anyone in the channel
-//! can drive the bot. `docs/voice/chat-commands.md` flags the follow-up.
+//! Permissions: read-only commands (`!help`, `!np`, `!queue`) are open
+//! to everyone in the channel; control commands need the invoker to pass
+//! the bot's [`ChatCommandPolicy`] (see [`crate::perms`]). [`handle_chat`]
+//! applies the gate; `docs/voice/chat-commands.md` documents it.
 //!
 //! Cleanroom rule: this module is derived from the `tsclientlib` upstream
 //! `MessageTarget` / `events::Event::Message` API, the `BotCommand` /
@@ -40,7 +42,25 @@ use music_bot_audio::yt_search::search_youtube_api;
 use crate::command::AudioSource;
 use crate::config::BotId;
 use crate::event::BotEvent;
-use crate::store::{MusicBotStore, NewTrack};
+use crate::perms::{Caller, ChatCommandPolicy, Denial, may_control};
+use crate::store::{MusicBotStore, NewTrack, Track};
+
+/// Most upcoming tracks `!queue` lists. The reply says how many more
+/// there are, so one chat line stays well under TeamSpeak's message
+/// size limit however long the queue is.
+pub const QUEUE_REPLY_MAX_TRACKS: usize = 10;
+
+/// Longest track title `!queue` prints, in characters. Longer titles
+/// are cut with an ellipsis.
+pub const QUEUE_REPLY_MAX_TITLE_CHARS: usize = 60;
+
+/// TeamSpeak's limit for one text message, in UTF-8 bytes. A longer
+/// reply is not delivered at all, so `!queue` stops listing tracks before
+/// it would pass this (titles in CJK or emoji take 3–4 bytes a character).
+pub const CHAT_MESSAGE_MAX_BYTES: usize = 1024;
+
+/// Bytes `!queue` keeps free for its `… and N more` line, whatever N is.
+const QUEUE_REPLY_MORE_RESERVE: usize = 32;
 
 /// One parsed chat command. The dispatcher decides what to do with it.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +90,40 @@ pub enum ParsedCommand {
     Volume(u8),
     /// `!np` — reply with the current now-playing line.
     NowPlaying,
+    /// `!help` — list the commands the invoker may use.
+    Help,
+    /// `!queue` — list the upcoming tracks (bounded, see
+    /// [`QUEUE_REPLY_MAX_TRACKS`]).
+    Queue,
+}
+
+impl ParsedCommand {
+    /// The verb as the invoker would type it, for replies.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            ParsedCommand::Radio { .. } => "radio",
+            ParsedCommand::Play { .. } => "play",
+            ParsedCommand::Stop => "stop",
+            ParsedCommand::Pause => "pause",
+            ParsedCommand::Resume => "resume",
+            ParsedCommand::Skip => "skip",
+            ParsedCommand::Prev => "prev",
+            ParsedCommand::Volume(_) => "vol",
+            ParsedCommand::NowPlaying => "np",
+            ParsedCommand::Help => "help",
+            ParsedCommand::Queue => "queue",
+        }
+    }
+
+    /// `true` for commands that change what the bot plays or how loud.
+    /// Those need the invoker to pass the bot's [`ChatCommandPolicy`];
+    /// the rest only read state and are open to everyone in the channel.
+    pub fn is_control(&self) -> bool {
+        !matches!(
+            self,
+            ParsedCommand::NowPlaying | ParsedCommand::Help | ParsedCommand::Queue
+        )
+    }
 }
 
 /// PURA-340 — what the bot actor must do to the audio pipeline after a
@@ -194,6 +248,8 @@ pub fn parse(line: &str) -> Result<ParsedCommand, ParseError> {
             }
         }
         "np" => Ok(ParsedCommand::NowPlaying),
+        "help" => Ok(ParsedCommand::Help),
+        "queue" => Ok(ParsedCommand::Queue),
         _ => Err(ParseError::Unknown),
     }
 }
@@ -250,7 +306,112 @@ pub(crate) async fn handle_command(
             (format!("volume {v}%"), ChatAudioAction::SetVolume(gain))
         }
         ParsedCommand::NowPlaying => (handle_np(bot_id, store).await, ChatAudioAction::None),
+        ParsedCommand::Queue => (handle_queue(bot_id, store).await, ChatAudioAction::None),
+        ParsedCommand::Help => (help_reply(&Ok(())), ChatAudioAction::None),
     }
+}
+
+/// The gated entry point for a saved bot's channel chat: refuse a
+/// control command the invoker may not use (with a reply that says why),
+/// answer `!help` for this invoker, and hand everything else to
+/// [`handle_command`].
+///
+/// `caller` is the invoker as the bot's own client list saw them when the
+/// line arrived; `None` when they were not on it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_chat(
+    bot_id: BotId,
+    store: &Arc<dyn MusicBotStore>,
+    events: &broadcast::Sender<BotEvent>,
+    cmd: ParsedCommand,
+    api_key: Option<&str>,
+    policy: &ChatCommandPolicy,
+    caller: Option<&Caller>,
+) -> (String, ChatAudioAction) {
+    let access = may_control(policy, caller);
+    if matches!(cmd, ParsedCommand::Help) {
+        return (help_reply(&access), ChatAudioAction::None);
+    }
+    if cmd.is_control()
+        && let Err(denial) = &access
+    {
+        return (denial.reply(cmd.verb()), ChatAudioAction::None);
+    }
+    handle_command(bot_id, store, events, cmd, api_key).await
+}
+
+/// `!help` for an invoker whose control access is `access`. Lists only
+/// what they may use, and says why control commands are missing.
+pub(crate) fn help_reply(access: &Result<(), Denial>) -> String {
+    const READ_ONLY: &str = "!help, !np (now playing), !queue (upcoming tracks)";
+    const CONTROL: &str = "!play <link | yt: search | library title>, !radio <link | title>, \
+!pause, !resume, !skip, !prev, !stop, !vol <0-100>";
+    match access {
+        Ok(()) => format!("commands: {READ_ONLY}, {CONTROL}"),
+        Err(denial) => format!(
+            "commands: {READ_ONLY}. Control commands are not available to you: {}",
+            denial.reason()
+        ),
+    }
+}
+
+async fn handle_queue(bot_id: BotId, store: &Arc<dyn MusicBotStore>) -> String {
+    match store.queue_peek(bot_id).await {
+        Ok(queue) => queue_reply(&queue),
+        Err(err) => {
+            warn!(?err, "queue_peek during !queue");
+            format!("queue: error: {err}")
+        }
+    }
+}
+
+/// `!queue` text for a queue whose head is the current track. At most
+/// [`QUEUE_REPLY_MAX_TRACKS`] upcoming tracks, titles cut to
+/// [`QUEUE_REPLY_MAX_TITLE_CHARS`], and never more than
+/// [`CHAT_MESSAGE_MAX_BYTES`]: a track line that would not fit is left
+/// out and counted in `… and N more`. Whole lines are added or left out,
+/// so the text is never cut inside a character.
+pub(crate) fn queue_reply(queue: &[Track]) -> String {
+    let Some((current, upcoming)) = queue.split_first() else {
+        return "queue is empty".to_string();
+    };
+    let mut out = format!("now: {}", short_title(&current.title));
+    if upcoming.is_empty() {
+        out.push_str(" | nothing queued after it");
+        return out;
+    }
+    let mut shown = 0;
+    for (n, track) in upcoming.iter().take(QUEUE_REPLY_MAX_TRACKS).enumerate() {
+        let line = format!("\n{}. {}", n + 1, short_title(&track.title));
+        // Room for the "… and N more" line whenever a track follows.
+        let reserve = if n + 1 < upcoming.len() {
+            QUEUE_REPLY_MORE_RESERVE
+        } else {
+            0
+        };
+        if out.len() + line.len() + reserve > CHAT_MESSAGE_MAX_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    let more = upcoming.len() - shown;
+    if more > 0 {
+        out.push_str(&format!("\n… and {more} more"));
+    }
+    out
+}
+
+fn short_title(title: &str) -> String {
+    let title = title.trim();
+    if title.chars().count() <= QUEUE_REPLY_MAX_TITLE_CHARS {
+        return title.to_string();
+    }
+    let cut: String = title
+        .chars()
+        .take(QUEUE_REPLY_MAX_TITLE_CHARS.saturating_sub(1))
+        .collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// The single short chat reply for a parse error, or `None` when the
@@ -617,6 +778,32 @@ mod parser_tests {
         assert_eq!(parse("!next"), Ok(ParsedCommand::Skip));
         assert_eq!(parse("!prev"), Ok(ParsedCommand::Prev));
         assert_eq!(parse("!np"), Ok(ParsedCommand::NowPlaying));
+        assert_eq!(parse("!help"), Ok(ParsedCommand::Help));
+        assert_eq!(parse("!HELP"), Ok(ParsedCommand::Help));
+        assert_eq!(parse("!queue"), Ok(ParsedCommand::Queue));
+    }
+
+    #[test]
+    fn read_only_and_control_split() {
+        for cmd in [
+            ParsedCommand::NowPlaying,
+            ParsedCommand::Help,
+            ParsedCommand::Queue,
+        ] {
+            assert!(!cmd.is_control(), "{cmd:?} must be open to everyone");
+        }
+        for cmd in [
+            ParsedCommand::Play { arg: "x".into() },
+            ParsedCommand::Radio { arg: "x".into() },
+            ParsedCommand::Stop,
+            ParsedCommand::Pause,
+            ParsedCommand::Resume,
+            ParsedCommand::Skip,
+            ParsedCommand::Prev,
+            ParsedCommand::Volume(10),
+        ] {
+            assert!(cmd.is_control(), "{cmd:?} must be gated");
+        }
     }
 
     #[test]
@@ -1005,5 +1192,257 @@ mod dispatch_tests {
 
         let (_r, full) = run(&store, ParsedCommand::Volume(100)).await;
         assert_eq!(full, ChatAudioAction::SetVolume(1.0));
+    }
+}
+
+/// Command gating: control commands need the bot's policy, read-only
+/// ones are open, `!help` and `!queue` answer per invoker.
+#[cfg(test)]
+mod gate_tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::store::{InMemoryMusicBotStore, TrackId};
+
+    const GUEST: u64 = 8;
+
+    fn caller(groups: &[u64]) -> Caller {
+        Caller {
+            server_groups: groups.iter().copied().collect::<BTreeSet<_>>(),
+            guest_group: GUEST,
+        }
+    }
+
+    async fn run(
+        store: &Arc<dyn MusicBotStore>,
+        cmd: ParsedCommand,
+        policy: &ChatCommandPolicy,
+        who: Option<&Caller>,
+    ) -> (String, ChatAudioAction) {
+        let (events, _rx) = broadcast::channel(64);
+        handle_chat(BotId(1), store, &events, cmd, None, policy, who).await
+    }
+
+    fn store() -> Arc<dyn MusicBotStore> {
+        Arc::new(InMemoryMusicBotStore::new())
+    }
+
+    #[tokio::test]
+    async fn a_guest_cannot_play_and_is_told_why() {
+        let store = store();
+        let (reply, action) = run(
+            &store,
+            ParsedCommand::Play {
+                arg: "https://example.com/a.mp3".into(),
+            },
+            &ChatCommandPolicy::Registered,
+            Some(&caller(&[GUEST])),
+        )
+        .await;
+        assert!(reply.starts_with("Refused !play:"), "{reply}");
+        assert!(reply.contains("guests"), "{reply}");
+        assert_eq!(action, ChatAudioAction::None);
+        assert!(
+            store.queue_peek(BotId(1)).await.unwrap().is_empty(),
+            "a refused !play must not touch the queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_control_command_is_refused_outside_the_allow_list() {
+        let store = store();
+        let policy = ChatCommandPolicy::Groups {
+            server_group_ids: vec![6],
+        };
+        for cmd in [
+            ParsedCommand::Radio { arg: "x".into() },
+            ParsedCommand::Stop,
+            ParsedCommand::Pause,
+            ParsedCommand::Resume,
+            ParsedCommand::Skip,
+            ParsedCommand::Prev,
+            ParsedCommand::Volume(5),
+        ] {
+            let verb = cmd.verb();
+            let (reply, action) = run(&store, cmd, &policy, Some(&caller(&[GUEST, 12]))).await;
+            assert!(reply.starts_with(&format!("Refused !{verb}:")), "{reply}");
+            assert!(reply.contains("#6"), "{reply}");
+            assert_eq!(action, ChatAudioAction::None, "{verb}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_group_drives_the_bot() {
+        let store = store();
+        let policy = ChatCommandPolicy::Groups {
+            server_group_ids: vec![6, 9],
+        };
+        let (reply, action) = run(
+            &store,
+            ParsedCommand::Play {
+                arg: "https://example.com/a.mp3".into(),
+            },
+            &policy,
+            Some(&caller(&[GUEST, 9])),
+        )
+        .await;
+        assert!(reply.starts_with("playing:"), "{reply}");
+        assert_eq!(action, ChatAudioAction::StartIfIdle);
+        let (_r, vol) = run(
+            &store,
+            ParsedCommand::Volume(40),
+            &policy,
+            Some(&caller(&[9])),
+        )
+        .await;
+        assert_eq!(vol, ChatAudioAction::SetVolume(0.4));
+    }
+
+    #[tokio::test]
+    async fn an_invoker_the_bot_cannot_see_is_refused_unless_open() {
+        let store = store();
+        let (reply, _) = run(
+            &store,
+            ParsedCommand::Skip,
+            &ChatCommandPolicy::Registered,
+            None,
+        )
+        .await;
+        assert!(reply.contains("cannot see your server groups"), "{reply}");
+        let (reply, _) = run(
+            &store,
+            ParsedCommand::Skip,
+            &ChatCommandPolicy::Everyone,
+            None,
+        )
+        .await;
+        assert_eq!(reply, "queue is empty");
+    }
+
+    #[tokio::test]
+    async fn read_only_commands_are_open_to_everyone() {
+        let store = store();
+        let off = ChatCommandPolicy::Groups {
+            server_group_ids: vec![],
+        };
+        for cmd in [ParsedCommand::NowPlaying, ParsedCommand::Queue] {
+            let (reply, action) = run(&store, cmd, &off, None).await;
+            assert_eq!(reply, "queue is empty");
+            assert_eq!(action, ChatAudioAction::None);
+        }
+    }
+
+    #[tokio::test]
+    async fn help_lists_only_what_the_invoker_may_use() {
+        let store = store();
+        let policy = ChatCommandPolicy::Registered;
+        let (allowed, _) = run(&store, ParsedCommand::Help, &policy, Some(&caller(&[6]))).await;
+        assert!(allowed.contains("!play"), "{allowed}");
+        assert!(allowed.contains("!queue"), "{allowed}");
+        let (guest, action) = run(
+            &store,
+            ParsedCommand::Help,
+            &policy,
+            Some(&caller(&[GUEST])),
+        )
+        .await;
+        assert!(guest.contains("!queue"), "{guest}");
+        assert!(!guest.contains("!play"), "{guest}");
+        assert!(guest.contains("guests cannot control"), "{guest}");
+        assert_eq!(action, ChatAudioAction::None);
+    }
+
+    fn track(n: u64, title: &str) -> Track {
+        Track {
+            id: TrackId(n),
+            source: AudioSource::Url(format!("https://example.com/{n}.mp3")),
+            title: title.to_string(),
+            duration_secs: None,
+            requested_by: None,
+        }
+    }
+
+    #[test]
+    fn queue_reply_shows_the_head_and_upcoming_tracks() {
+        assert_eq!(queue_reply(&[]), "queue is empty");
+        assert_eq!(
+            queue_reply(&[track(1, "Only")]),
+            "now: Only | nothing queued after it"
+        );
+        assert_eq!(
+            queue_reply(&[track(1, "Head"), track(2, "Next"), track(3, "Later")]),
+            "now: Head\n1. Next\n2. Later"
+        );
+    }
+
+    #[test]
+    fn queue_reply_is_bounded() {
+        let long = "x".repeat(500);
+        let queue: Vec<Track> = (0..200).map(|n| track(n, &long)).collect();
+        let reply = queue_reply(&queue);
+        assert_eq!(
+            reply.lines().count(),
+            1 + QUEUE_REPLY_MAX_TRACKS + 1,
+            "{reply}"
+        );
+        assert!(reply.ends_with(&format!("… and {} more", 199 - QUEUE_REPLY_MAX_TRACKS)));
+        for line in reply.lines() {
+            assert!(
+                line.chars().count() <= QUEUE_REPLY_MAX_TITLE_CHARS + 8,
+                "{line}"
+            );
+        }
+        // TeamSpeak caps a text message at 1024 bytes.
+        assert!(reply.len() < 1024, "reply is {} bytes", reply.len());
+    }
+
+    /// Review finding on #112: titles were cut by characters only, so a
+    /// queue of CJK or emoji titles (3–4 bytes a character) passed
+    /// TeamSpeak's 1024-byte limit and the reply was never delivered.
+    #[test]
+    fn queue_reply_stays_within_the_byte_limit_for_wide_characters() {
+        for wide in ["曲", "🎵"] {
+            let title = wide.repeat(500);
+            let queue: Vec<Track> = (0..200).map(|n| track(n, &title)).collect();
+            let reply = queue_reply(&queue);
+            assert!(
+                reply.len() <= CHAT_MESSAGE_MAX_BYTES,
+                "{wide}: reply is {} bytes",
+                reply.len()
+            );
+            // Every upcoming track is either listed or counted.
+            let listed = reply.lines().count() - 2;
+            assert!(listed >= 1, "{wide}: {reply}");
+            assert!(listed < QUEUE_REPLY_MAX_TRACKS, "{wide}: {reply}");
+            assert!(
+                reply.ends_with(&format!("… and {} more", 199 - listed)),
+                "{wide}: {reply}"
+            );
+        }
+        // A short wide queue is listed in full, with no count line.
+        let short: Vec<Track> = (0..4).map(|n| track(n, &"曲".repeat(500))).collect();
+        let reply = queue_reply(&short);
+        assert_eq!(reply.lines().count(), 4, "{reply}");
+        assert!(!reply.contains("more"), "{reply}");
+        assert!(reply.len() <= CHAT_MESSAGE_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn queue_command_lists_the_stored_queue() {
+        let store = store();
+        for (title, url) in [("A", "https://e/a.mp3"), ("B", "https://e/b.mp3")] {
+            store
+                .queue_enqueue(BotId(1), NewTrack::url(title, url))
+                .await
+                .unwrap();
+        }
+        let (reply, _) = run(
+            &store,
+            ParsedCommand::Queue,
+            &ChatCommandPolicy::Everyone,
+            None,
+        )
+        .await;
+        assert_eq!(reply, "now: A\n1. B");
     }
 }
