@@ -241,13 +241,19 @@ impl Shutdown {
         F: Future<Output = std::io::Result<()>> + Send + 'static,
     {
         let mut serve = tokio::spawn(serve);
+        // `biased`: after a signal the server can finish at once, so both
+        // arms may be ready; the signal decides. A server error after the
+        // signal is logged, never a reason to skip the hooks.
         tokio::select! {
+            biased;
+            _ = self.inner.token.cancelled() => {}
             res = &mut serve => {
-                res??;
+                if !self.is_triggered() {
+                    res??;
+                }
                 // The server stopped on its own; still run the hooks.
                 self.trigger();
             }
-            _ = self.inner.token.cancelled() => {}
         }
         let budget = self.inner.budget;
         let started = Instant::now();

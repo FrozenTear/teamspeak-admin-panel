@@ -203,21 +203,36 @@ async fn main() -> Result<()> {
             })
             .into_future(),
     );
+    // `biased`: once a stop is requested the server finishes almost at
+    // once, so both arms are ready. An unbiased select could take the
+    // `serve` arm and return before any bot is disconnected.
+    let mut served = None;
     tokio::select! {
-        res = &mut serve => {
-            return res.context("music control plane task")?.context("serve music control plane");
-        }
+        biased;
         _ = stop_rx.wait_for(|stop| *stop) => {}
+        res = &mut serve => served = Some(res),
+    }
+    if !*stop_rx.borrow()
+        && let Some(res) = served
+    {
+        // The server ended on its own, before any signal.
+        return res
+            .context("music control plane task")?
+            .context("serve music control plane");
     }
 
     // Bots and summon clients disconnect while HTTP drains. Each step is
     // bounded so the whole exit stays well inside podman's 10 s default
     // stop timeout: max(HTTP_DRAIN, PER_CLIENT) + RESOLVER_STOP ≈ 5 s.
-    let (http, summary) = tokio::join!(
-        tokio::time::timeout(HTTP_DRAIN, serve),
-        supervisor.shutdown_all(PER_CLIENT),
-    );
-    if http.is_err() {
+    let drain = async move {
+        match served {
+            // Already finished; a JoinHandle must not be polled again.
+            Some(_) => true,
+            None => tokio::time::timeout(HTTP_DRAIN, serve).await.is_ok(),
+        }
+    };
+    let (drained, summary) = tokio::join!(drain, supervisor.shutdown_all(PER_CLIENT));
+    if !drained {
         warn!(
             ?HTTP_DRAIN,
             "control-plane requests still open — dropping them"
