@@ -87,7 +87,7 @@ sent per message. An invoker the bot cannot see on its client list is
 refused unless the mode is `everyone`.
 
 A refused command does nothing and gets one reply that says why, for
-example `!skip refused: only members of server groups #6, #9 can control
+example `Refused !skip: only members of server groups #6, #9 can control
 this bot. Ask a server admin to add you, or to change the bot's allowed
 groups in the panel.`
 
@@ -118,8 +118,10 @@ Every successfully-parsed command sends exactly one reply message via
 `Connection::send_message(MessageTarget::Channel, …)`. Replies are
 short — no emoji, no leading `!` (so a sibling bot in the channel can't
 loop on its own output). `!queue` is the one multi-line reply, bounded to
-11 lines. Refusals start with `!<verb> refused:`; the `!` is not at the
-start of a line a parser would read as a bare command verb.
+11 lines. Refusals start with `Refused !<verb>:`, so they never begin
+with `!`: another saved bot in the channel would otherwise parse
+`!stop refused: …` as `!stop`, and two bots that both refuse would answer
+each other forever.
 
 User-visible parse errors (`MissingArg`, `BadVolume`) reply with the
 error's `Display` impl. `Empty` and `Unknown` are silent by design.

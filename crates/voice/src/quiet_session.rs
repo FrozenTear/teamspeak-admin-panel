@@ -1249,7 +1249,7 @@ mod tests {
             let Line::Say(text) = &gated else {
                 panic!("{line} -> {gated:?}");
             };
-            assert!(text.starts_with(&format!("!{verb} refused")), "{text}");
+            assert!(text.starts_with(&format!("Refused !{verb}:")), "{text}");
             // A refusal stays in the channel: not Done, not a song.
             let react = command_react(gated);
             assert!(!react.leaves_the_channel(), "{line}");
@@ -1278,7 +1278,7 @@ mod tests {
         let access = |who: Option<&Caller>| director.summon_access(server, who);
 
         let refused = gate_handed_play(guest, access).unwrap_err();
-        assert!(refused.starts_with("!play refused"), "{refused}");
+        assert!(refused.starts_with("Refused !play:"), "{refused}");
         assert!(refused.contains("guests"), "{refused}");
         assert_eq!(gate_handed_play(member, access), Ok(()));
         assert!(

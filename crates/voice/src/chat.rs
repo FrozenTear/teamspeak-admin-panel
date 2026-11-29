@@ -1239,7 +1239,7 @@ mod gate_tests {
             Some(&caller(&[GUEST])),
         )
         .await;
-        assert!(reply.starts_with("!play refused"), "{reply}");
+        assert!(reply.starts_with("Refused !play:"), "{reply}");
         assert!(reply.contains("guests"), "{reply}");
         assert_eq!(action, ChatAudioAction::None);
         assert!(
@@ -1265,7 +1265,7 @@ mod gate_tests {
         ] {
             let verb = cmd.verb();
             let (reply, action) = run(&store, cmd, &policy, Some(&caller(&[GUEST, 12]))).await;
-            assert!(reply.starts_with(&format!("!{verb} refused")), "{reply}");
+            assert!(reply.starts_with(&format!("Refused !{verb}:")), "{reply}");
             assert!(reply.contains("#6"), "{reply}");
             assert_eq!(action, ChatAudioAction::None, "{verb}");
         }

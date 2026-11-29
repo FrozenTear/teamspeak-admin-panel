@@ -76,9 +76,12 @@ pub enum Denial {
 }
 
 impl Denial {
-    /// The chat answer for a refused `!{verb}`.
+    /// The chat answer for a refused `!{verb}`. It must never parse as a
+    /// command: another saved bot in the same channel reads this line, and
+    /// a reply that began with `!stop` would be refused again (a reply
+    /// loop between bots) or, by a bot that allows it, obeyed.
     pub fn reply(&self, verb: &str) -> String {
-        format!("!{verb} refused: {}", self.reason())
+        format!("Refused !{verb}: {}", self.reason())
     }
 
     /// Why, and what to ask for, in one sentence or two.
@@ -240,9 +243,44 @@ mod tests {
             allowed: vec![6, 9],
         }
         .reply("skip");
-        assert!(r.starts_with("!skip refused"), "{r}");
+        assert!(r.starts_with("Refused !skip:"), "{r}");
         assert!(r.contains("#6, #9"), "{r}");
         assert!(Denial::GuestOnly.reply("vol").contains("guests"));
+    }
+
+    /// Review finding on #112: two saved bots in one channel, both with
+    /// chat control off, answered each other's `!stop refused: …` forever,
+    /// because the reply parsed as `!stop`. No refusal may parse as a
+    /// command, for any verb or reason.
+    #[test]
+    fn no_denial_reply_parses_as_a_command() {
+        let denials = [
+            Denial::ChatControlOff,
+            Denial::GuestOnly,
+            Denial::NotInGroups { allowed: vec![6] },
+            Denial::NotInGroups {
+                allowed: vec![6, 9],
+            },
+            Denial::UnknownCaller,
+            Denial::NoBotAllows,
+        ];
+        let verbs = [
+            "play", "radio", "stop", "pause", "resume", "skip", "next", "prev", "vol", "help",
+            "np", "queue",
+        ];
+        for denial in &denials {
+            for verb in verbs {
+                let reply = denial.reply(verb);
+                assert!(
+                    matches!(
+                        crate::chat::parse(&reply),
+                        Err(crate::chat::ParseError::Unknown)
+                    ),
+                    "{reply:?} parses as {:?}",
+                    crate::chat::parse(&reply)
+                );
+            }
+        }
     }
 
     #[test]

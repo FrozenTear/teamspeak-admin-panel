@@ -3296,7 +3296,7 @@ mod tests {
         )
         .await;
         let reply = next_reply(&mut rx);
-        assert!(reply.starts_with("!vol refused"), "{reply}");
+        assert!(reply.starts_with("Refused !vol:"), "{reply}");
         assert_eq!(volume.get(), 1.0, "a refused !vol leaves the gain alone");
 
         set_policy(&policy, crate::ChatCommandPolicy::Everyone);
