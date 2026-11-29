@@ -35,10 +35,12 @@
 //!
 //! ```ignore
 //! // In `run_serve`, before `shutdown.run(..)`:
-//! let coalescer = coalescer.clone();
-//! shutdown.after_drain("last-seen-coalescer", Duration::from_secs(2), move || async move {
-//!     coalescer.flush().await;
+//! let db = database.clone();
+//! let activity = state.activity.clone();
+//! shutdown.after_drain("activity-flush", Duration::from_secs(2), move || async move {
+//!     activity.flush(&db).await;
 //! });
+//! // (`ActivityRecorder::flush_on_shutdown` is exactly this.)
 //! ```
 //!
 //! The closure runs once, on shutdown, and is dropped unrun if the process
@@ -480,11 +482,17 @@ mod tests {
         shutdown.after_drain("flush", Duration::from_secs(1), move || async move {
             *f.lock().unwrap() = Some(Instant::now());
         });
+        // The handler says when it is running, so the signal lands while the
+        // request is in flight rather than after a fixed sleep (a slow host
+        // may not have connected yet, and the closed listener refuses it).
+        let started = Arc::new(tokio::sync::Notify::new());
+        let st = started.clone();
         let app = Router::new().route(
             "/slow",
             get(move || {
-                let s = s.clone();
+                let (s, st) = (s.clone(), st.clone());
                 async move {
+                    st.notify_one();
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     *s.lock().unwrap() = Some(Instant::now());
                     "done"
@@ -507,7 +515,7 @@ mod tests {
                 .await
                 .unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        started.notified().await;
         shutdown.trigger();
         assert_eq!(request.await.unwrap(), "done");
         run.await.unwrap().unwrap();

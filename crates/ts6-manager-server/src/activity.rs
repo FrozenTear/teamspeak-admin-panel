@@ -40,13 +40,11 @@
 //!
 //! ## Shutdown
 //!
-//! [`ActivityRecorder::flush`] is `async` and idempotent. The graceful
-//! shutdown path should call it once after the HTTP server stopped
-//! accepting requests and before the process exits:
-//!
-//! ```ignore
-//! state.activity.flush(&state.db).await;
-//! ```
+//! [`ActivityRecorder::flush`] is `async` and idempotent.
+//! [`ActivityRecorder::flush_on_shutdown`] registers it as an
+//! `after_drain` hook on [`crate::shutdown::Shutdown`] (`run_serve` does
+//! this at boot), so it runs once after in-flight HTTP requests finished
+//! and before the process exits, bounded by [`ACTIVITY_SHUTDOWN_FLUSH`].
 //!
 //! Without it, at most one interval of `lastSeenAt` / `lastLoginAt`
 //! bookkeeping is lost on exit; nothing else depends on it.
@@ -74,6 +72,13 @@ use crate::repos::activity as repo;
 /// - a crash loses at most 30 s of "last seen" bookkeeping, which nothing
 ///   else depends on.
 pub const ACTIVITY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest the final flush may take during graceful shutdown. It runs as
+/// an `after_drain` hook (see [`crate::shutdown`]), in parallel with the
+/// other after-drain hooks; a single batched transaction plus the
+/// conflict retries below fits well inside it. If it overruns, the hook is
+/// abandoned and the pending timestamps are lost (bookkeeping only).
+pub const ACTIVITY_SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 
 /// Attempts per [`ActivityRecorder::flush`] when the store reports a
 /// retryable transaction conflict. Anything still pending after that stays
@@ -236,6 +241,22 @@ impl ActivityRecorder {
     /// module docs).
     pub fn spawn_flusher(&self, db: Arc<Database>) -> tokio::task::JoinHandle<()> {
         self.spawn_flusher_every(db, ACTIVITY_FLUSH_INTERVAL)
+    }
+
+    /// Register the final flush on `shutdown` as an after-drain hook, so
+    /// the timestamps recorded by the last in-flight requests are written
+    /// before the process exits. Without it a restart drops up to
+    /// [`ACTIVITY_FLUSH_INTERVAL`] of `lastSeenAt` / `lastLoginAt` updates.
+    pub fn flush_on_shutdown(&self, shutdown: &crate::shutdown::Shutdown, db: Arc<Database>) {
+        let this = self.clone();
+        shutdown.after_drain(
+            "activity-flush",
+            ACTIVITY_SHUTDOWN_FLUSH,
+            move || async move {
+                let written = this.flush(&db).await;
+                tracing::info!(written, "activity timestamps flushed on shutdown");
+            },
+        );
     }
 
     fn spawn_flusher_every(
@@ -455,6 +476,85 @@ mod tests {
         assert_eq!(rec.server_last_seen(1, None), Some(t1));
         forget_written(&mut rec.lock().servers, &[(1, t1)]);
         assert_eq!(rec.pending_len(), 0);
+    }
+
+    /// The shutdown wiring: a dashboard load and a login that are still in
+    /// flight when SIGTERM lands are recorded, the HTTP drain lets them
+    /// finish, and the after-drain hook writes both timestamps before
+    /// `Shutdown::run` returns, long before the 30 s ticker would have.
+    #[tokio::test]
+    async fn shutdown_flushes_pending_last_seen_and_last_login() {
+        use crate::shutdown::{Budget, Shutdown};
+        use axum::{Router, routing::get};
+        use std::future::IntoFuture;
+
+        let db = db().await;
+        let sid = seed_server(&db).await;
+        let uid = seed_user(&db, "dave").await;
+        let rec = ActivityRecorder::new();
+        // The production ticker: its first write is 30 s out, so anything
+        // in the DB after shutdown came from the shutdown hook.
+        let ticker = rec.spawn_flusher(db.clone());
+
+        let shutdown = Shutdown::with_budget(Budget {
+            http_drain: Duration::from_secs(2),
+            total: Duration::from_secs(5),
+            // The watchdog must never fire inside the test binary.
+            hard_exit: Duration::from_secs(3600),
+        });
+        rec.flush_on_shutdown(&shutdown, db.clone());
+
+        // The handler says when it is running, so the signal lands while
+        // the request is in flight (not after a fixed sleep, which a slow
+        // host can lose to the listener closing).
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (r, st) = (rec.clone(), started.clone());
+        let app = Router::new().route(
+            "/dashboard-and-login",
+            get(move || {
+                let (r, st) = (r.clone(), st.clone());
+                async move {
+                    st.notify_one();
+                    // Still running when the signal arrives.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    r.record_server_seen(sid);
+                    r.record_login(uid);
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.token().cancelled_owned())
+            .into_future();
+        let s = shutdown.clone();
+        let run = tokio::spawn(async move { s.run(serve).await });
+
+        let before = Utc::now();
+        let request = tokio::spawn(async move {
+            reqwest::get(format!("http://{addr}/dashboard-and-login"))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+        shutdown.trigger();
+        assert_eq!(request.await.unwrap(), "ok");
+        let outcomes = run.await.unwrap().unwrap();
+
+        let hook = outcomes
+            .iter()
+            .find(|o| o.name == "activity-flush")
+            .expect("activity-flush hook ran");
+        assert!(hook.finished, "flush hook overran its timeout");
+        assert_eq!(rec.pending_len(), 0, "nothing left pending after shutdown");
+        let seen = stored_seen(&db, sid).await.expect("lastSeenAt flushed");
+        let login = stored_login(&db, uid).await.expect("lastLoginAt flushed");
+        assert!(seen >= before && login >= before);
+        ticker.abort();
     }
 
     #[tokio::test]
