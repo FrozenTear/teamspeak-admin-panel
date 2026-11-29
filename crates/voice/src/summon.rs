@@ -143,8 +143,11 @@ pub enum Heard {
 /// What a connected summon client is told to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCmd {
-    /// Replace the song with this request.
-    Play(String),
+    /// Replace the song with `request`. Handed over from outside the
+    /// channel (private message, poke, server chat) by `caller`, who is
+    /// in the channel this client plays in. The session checks `caller`
+    /// against the live chat command policy before it plays.
+    Play { caller: u16, request: String },
     /// A waiting client was picked for this caller. The song is handed
     /// over by [`SummonDirector::seat`].
     Serve(u16),
@@ -1061,7 +1064,10 @@ impl SummonState {
             // That channel already has a summon client. It heard channel
             // chat itself; anything else is handed to it.
             if heard == Heard::Crossing {
-                let _ = there.cmds.send(SessionCmd::Play(arg));
+                let _ = there.cmds.send(SessionCmd::Play {
+                    caller,
+                    request: arg,
+                });
             }
             return;
         }
@@ -1661,9 +1667,14 @@ mod tests {
         // Someone else in that channel, by private message.
         director.hear(SERVER, 11, "!play yt:next one", Heard::Crossing);
         assert_eq!(director.quiet_count(SERVER), 1);
+        // Handed over with who sent it: the seated client checks that
+        // person against the policy before it plays (quiet_session).
         assert_eq!(
             launch.cmds.try_recv().unwrap(),
-            SessionCmd::Play("yt:next one".into())
+            SessionCmd::Play {
+                caller: 11,
+                request: "yt:next one".into()
+            }
         );
         // The panel's copy of channel chat there: the client heard it.
         director.hear(SERVER, 11, "!play yt:third", Heard::Panel);

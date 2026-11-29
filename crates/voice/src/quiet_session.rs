@@ -303,12 +303,35 @@ impl Session<'_> {
                     }
                 }
                 cmd = cmds.recv() => match cmd {
-                    Some(SessionCmd::Play(arg)) => {
-                        hold.clear_for_new_song();
-                        if let Err(err) =
-                            play(live, &arg, con, &mut current, &mut frames, &volume).await
-                        {
-                            break Outcome::ResolveFailed(err);
+                    Some(SessionCmd::Play { caller: invoker, request }) => {
+                        // Handed over from outside this channel, so
+                        // `react` never gated it. Same check as channel
+                        // chat, against the live policy.
+                        let gate = gate_handed_play(
+                            || {
+                                con.get_state()
+                                    .ok()
+                                    .and_then(|book| Caller::from_book(book, invoker))
+                            },
+                            |who| director.summon_access(server, who),
+                        );
+                        match gate {
+                            Err(reply) => {
+                                info!(
+                                    %server, summon, caller = invoker,
+                                    "handed-over play refused by the chat command policy"
+                                );
+                                send_private(con, invoker, &reply);
+                            }
+                            Ok(()) => {
+                                hold.clear_for_new_song();
+                                if let Err(err) =
+                                    play(live, &request, con, &mut current, &mut frames, &volume)
+                                        .await
+                                {
+                                    break Outcome::ResolveFailed(err);
+                                }
+                            }
                         }
                     }
                     // Sent only to a client that waits at home.
@@ -407,7 +430,7 @@ impl Session<'_> {
                     Some(SessionCmd::Serve(caller)) => return Waited::Serve(caller),
                     Some(SessionCmd::Home) => return Waited::Rehome,
                     // A song for the channel it played in before.
-                    Some(SessionCmd::Play(_)) => {}
+                    Some(SessionCmd::Play { .. }) => {}
                     Some(SessionCmd::Stop) | None => return Waited::Leave(Outcome::Stopped),
                 },
                 ev = async { con.events().next().await } => match ev {
@@ -851,6 +874,19 @@ fn gate_line(
     }
 }
 
+/// A `!play` another member of this client's channel sent from outside
+/// it (private message, poke, server chat), handed over by
+/// [`SummonDirector::hear`]. It never passes [`gate_line`], so it is
+/// checked here against the live policy. `Err` is the refusal to send the
+/// invoker privately.
+fn gate_handed_play(
+    caller: impl FnOnce() -> Option<Caller>,
+    access: impl FnOnce(Option<&Caller>) -> Result<(), Denial>,
+) -> Result<(), String> {
+    let caller = caller();
+    access(caller.as_ref()).map_err(|denial| denial.reply("play"))
+}
+
 /// `!help` in a summon client's channel.
 fn summon_help(access: &Result<(), Denial>) -> String {
     match access {
@@ -1219,6 +1255,42 @@ mod tests {
             assert!(!react.leaves_the_channel(), "{line}");
             assert!(matches!(react, React::Say(_)), "{line}");
         }
+    }
+
+    /// Review finding on #112: a guest in a channel that already has a
+    /// summon client could PM or poke it `!play …` and replace the song,
+    /// because the hand-over skipped the policy. It is checked now, and a
+    /// policy tightened while the client plays applies to the next line.
+    #[test]
+    fn a_handed_over_play_is_checked_against_the_live_policy() {
+        use crate::perms::{ChatCommandPolicy, policy_cell};
+
+        let director = SummonDirector::new(std::env::temp_dir().join("handed-play-identities"));
+        let server = "voice.example:9987";
+        let cell = policy_cell(ChatCommandPolicy::Registered);
+        director.register_policy(server, 1, cell.clone());
+        let member = || {
+            Some(Caller {
+                server_groups: [7].into_iter().collect(),
+                guest_group: 8,
+            })
+        };
+        let access = |who: Option<&Caller>| director.summon_access(server, who);
+
+        let refused = gate_handed_play(guest, access).unwrap_err();
+        assert!(refused.starts_with("!play refused"), "{refused}");
+        assert!(refused.contains("guests"), "{refused}");
+        assert_eq!(gate_handed_play(member, access), Ok(()));
+        assert!(
+            gate_handed_play(|| None, access).is_err(),
+            "an invoker this client cannot see is refused"
+        );
+
+        *cell.write().unwrap() = ChatCommandPolicy::Groups {
+            server_group_ids: vec![6],
+        };
+        let refused = gate_handed_play(member, access).unwrap_err();
+        assert!(refused.contains("#6"), "{refused}");
     }
 
     #[test]
