@@ -31,6 +31,8 @@ the web UI.
 | `!prev`            | Replay previous track if available                  | No queue history yet (forward-only queue ships in PURA-121). Replies "previous track not yet supported"          |
 | `!vol <0..100>`    | Per-bot volume                                      | Emits `AudioCommand::SetVolume(v/100)` stub. Replies `volume <v>`. (Real volume control lands in WS-2.)          |
 | `!np`              | Reply with now-playing                              | Reads `MusicBotStore::queue_current`. Replies `now playing: <title>` or `queue is empty`                         |
+| `!queue`           | List upcoming tracks                                | Replies `now: <head>` then up to 10 upcoming titles (each cut to 60 chars) and `… and N more`                    |
+| `!help`            | List the commands the invoker may use               | Read-only commands always; control commands only when the invoker passes the bot's policy, else the reason       |
 
 ### Source resolution
 
@@ -62,33 +64,62 @@ the web UI.
 - Missing required args (`!play`, `!radio`, `!vol` with no value) reply
   ``!<verb>` requires an argument``.
 
-## Permission model — TODO
+## Permissions
 
-WS-4 starts permissive: **anyone in the channel can drive the bot**.
-There is no allow-list, no channel-group / server-group check, no per-UID
-gating. This is fine for a single-operator self-host but gets ugly fast in
-a public lobby.
+Commands split into two classes:
 
-Follow-up should add at least:
+- **Read-only** — `!help`, `!np`, `!queue`. Open to everyone who can type
+  in the bot's channel.
+- **Control** — `!play`, `!radio`, `!stop`, `!pause`, `!resume`, `!skip`
+  / `!next`, `!prev`, `!vol`. The invoker must pass the bot's chat-command
+  policy (`ChatCommandPolicy`, `crates/shared/src/music_bots.rs`):
 
-- An "operator UID list" the bot reads on boot (env or store-backed), and
-  rejects commands from anyone else with a single short reply.
-- An "operator channel-group" check using `tsclientlib`'s book — the bot
-  walks `book.channel_groups[client.channel_group]` and accepts only the
-  configured group ids.
+| `mode`       | Who may use control commands                                                        |
+| ------------ | ----------------------------------------------------------------------------------- |
+| `everyone`   | Anyone in the channel (the behaviour before gating existed)                         |
+| `registered` | Anyone with a server group other than the server's default group (Guest)           |
+| `groups`     | Members of one of `serverGroupIds`. An **empty** list turns chat control off        |
 
-Whichever route, the rejection path stays "single short reply" — chat
-noise rule applies in both directions.
+The invoker's server groups are read from the bot's own connection book
+(`Client::server_groups`, kept current by the server's
+`notifyclientservergroupadded/removed`) when the line arrives. No query is
+sent per message. An invoker the bot cannot see on its client list is
+refused unless the mode is `everyone`.
 
-The bot already filters out its own client id from the event scan, so
-self-loops on replies are not a concern.
+A refused command does nothing and gets one reply that says why, for
+example `!skip refused: only members of server groups #6, #9 can control
+this bot. Ask a server admin to add you, or to change the bot's allowed
+groups in the panel.`
+
+**Default.** A bot with no stored policy (every bot saved before gating,
+and every new bot until it is changed) runs with
+`DEFAULT_CHAT_COMMAND_POLICY = registered`, defined once in
+`crates/shared/src/music_bots.rs`. Guests are refused; anyone the server
+has given a group, admins included, keeps working.
+
+**No admin lock-out.** The policy gates chat only. The panel's music
+controls never pass through it, so a panel admin can always drive the bot
+and change the policy, including from `groups` with an empty list.
+
+**Changing it.** `GET` / `PUT /api/music-bots/{id}/command-policy` (see
+`music-bots-api.md`). A change is stored on the bot's `music_bot_runtime`
+row (migration 0021) and applies to the next chat line without a
+reconnect. There is no panel control yet; the API is the only way to set it.
+
+**Summon clients** follow the saved bots on their server: a caller any
+saved bot there would obey may summon a client and use control commands
+in its channel; anyone else gets the same kind of reply (a private message
+when the refusal happens as the summon client finds the caller). `!help`
+works in a summon client's channel too.
 
 ## Reply policy
 
-Every successfully-parsed command sends exactly one reply line via
+Every successfully-parsed command sends exactly one reply message via
 `Connection::send_message(MessageTarget::Channel, …)`. Replies are
-short — no multi-line summaries, no emoji, no leading `!` (so a sibling
-bot in the channel can't loop on its own output).
+short — no emoji, no leading `!` (so a sibling bot in the channel can't
+loop on its own output). `!queue` is the one multi-line reply, bounded to
+11 lines. Refusals start with `!<verb> refused:`; the `!` is not at the
+start of a line a parser would read as a bare command verb.
 
 User-visible parse errors (`MissingArg`, `BadVolume`) reply with the
 error's `Display` impl. `Empty` and `Unknown` are silent by design.

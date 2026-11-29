@@ -97,6 +97,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0020_music_summon_home",
         include_str!("../../migrations/0020_music_summon_home.surql"),
     ),
+    (
+        "0021_music_bot_command_policy",
+        include_str!("../../migrations/0021_music_bot_command_policy.surql"),
+    ),
 ];
 
 #[derive(Debug, Deserialize, SurrealValue)]

@@ -38,6 +38,105 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/music-bots/{id}/join", post(join))
         .route("/api/music-bots/{id}/leave", post(leave))
         .route("/api/music-bots/{id}/events", get(events_sse))
+        .route(
+            "/api/music-bots/{id}/command-policy",
+            get(get_command_policy).put(put_command_policy),
+        )
+}
+
+/// `GET /api/music-bots/{id}/command-policy` — who may use this bot's
+/// chat control commands. The stored value, or the default when none is
+/// stored (`isDefault: true`). Same visibility as the detail route.
+async fn get_command_policy(
+    State(state): State<AppState>,
+    RequireAuth(user): RequireAuth,
+    Path(id): Path<u64>,
+) -> Result<Json<wire::ChatCommandPolicyResponse>, Response> {
+    let infos = state
+        .music_bots
+        .supervisor
+        .list()
+        .await
+        .map_err(map_music_runtime_error)?;
+    let info = infos
+        .into_iter()
+        .find(|i| i.id == music_bot::BotId(id))
+        .ok_or_else(|| not_found("bot not found"))?;
+    if bot_visibility(&state, &user, &info.server_addr)
+        .await?
+        .is_none()
+    {
+        return Err(not_found("bot not found"));
+    }
+    let stored = crate::repos::music_bot_runtime::get(&state.db, id as i64)
+        .await
+        .map_err(|err| {
+            error!(bot = id, ?err, "command policy read failed");
+            internal("command policy read failed")
+        })?
+        .and_then(|row| row.command_policy());
+    Ok(Json(wire::ChatCommandPolicyResponse {
+        bot_id: wire::BotId(id),
+        is_default: stored.is_none(),
+        policy: stored.unwrap_or_default(),
+    }))
+}
+
+/// `PUT /api/music-bots/{id}/command-policy` — replace the policy. Body
+/// is the policy itself, e.g. `{"mode":"groups","serverGroupIds":[6]}`.
+/// Stored first (so it survives a restart), then applied to the live
+/// bot and its server's summon clients without a reconnect. The panel's
+/// own controls are never gated, so no value locks an admin out.
+async fn put_command_policy(
+    State(state): State<AppState>,
+    RequireModerator(user): RequireModerator,
+    Path(id): Path<u64>,
+    Json(policy): Json<wire::ChatCommandPolicy>,
+) -> Result<Json<wire::ChatCommandPolicyResponse>, Response> {
+    let started = Instant::now();
+    let policy = policy.normalized().map_err(|msg| validation(&msg))?;
+    let binding = require_bot_write(&state, &user, id).await?;
+    let stored = crate::repos::music_bot_runtime::set_command_policy(&state.db, id as i64, &policy)
+        .await
+        .map_err(|err| {
+            error!(bot = id, ?err, "command policy write failed");
+            internal("command policy write failed")
+        })?;
+    if !stored {
+        // The bot runs but was never persisted (its create-time write
+        // failed). Apply live anyway; it reverts on the next restart.
+        warn!(
+            bot = id,
+            "music bot has no stored row; command policy applies until restart"
+        );
+    }
+    state
+        .music_bots
+        .supervisor
+        .send(
+            music_bot::BotId(id),
+            BotCommand::SetCommandPolicy(policy.clone()),
+        )
+        .await
+        .map_err(translate_send_error)?;
+    let detail = serde_json::to_string(&policy).unwrap_or_default();
+    audit::AuditEntry::success(
+        binding.as_ref().map(|server| server.id).unwrap_or(0),
+        0,
+        user.id,
+        &user.username,
+        "music_bot.command_policy",
+        Some(id as i64),
+        &detail,
+        started.elapsed(),
+    )
+    .emit();
+    info!(bot = id, policy = %detail, "music-bot chat command policy set");
+    Ok(Json(wire::ChatCommandPolicyResponse {
+        bot_id: wire::BotId(id),
+        policy,
+        is_default: false,
+    }))
 }
 
 async fn list(

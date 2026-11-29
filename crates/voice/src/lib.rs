@@ -17,6 +17,7 @@ mod command;
 mod config;
 mod event;
 pub mod healthcheck;
+mod perms;
 mod quiet_session;
 mod runtime;
 pub mod runtime_api;
@@ -32,6 +33,7 @@ pub use chat::{ParseError as ChatParseError, ParsedCommand, parse as parse_chat_
 pub use command::{AudioCommand, AudioSource, BotCommand, ChannelId, QueueCommand};
 pub use config::{BotConfig, BotId};
 pub use event::{BotError, BotEvent, DisconnectKind};
+pub use perms::{ChatCommandPolicy, DEFAULT_CHAT_COMMAND_POLICY};
 pub use runtime::ensure_voice_runtime;
 pub use state::{BotState, IllegalTransition};
 pub use store::{

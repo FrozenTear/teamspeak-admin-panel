@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::perms::ChatCommandPolicy;
 use crate::store::{NewTrack, PlaylistName, TrackId};
 
 /// Channel ID on the TS6 server. Mirrors `tsclientlib::ChannelId`'s newtype
@@ -42,6 +43,11 @@ pub enum BotCommand {
     /// can stage a queue while the bot is `Disconnected` and the audio
     /// task will pick it up on connect.
     Queue(QueueCommand),
+    /// Replace who may use this bot's chat control commands. Applied by
+    /// the [`crate::BotHandle`] itself (it owns the live policy), valid in
+    /// every lifecycle state, and never reaches the actor's state machine.
+    /// The next chat line, and the server's summon clients, use it.
+    SetCommandPolicy(ChatCommandPolicy),
 }
 
 /// Audio sub-commands. Stubbed for WS-1 — the bot actor logs them and
@@ -150,6 +156,9 @@ mod tests {
             BotCommand::Queue(QueueCommand::Reorder(vec![TrackId(7), TrackId(8)])),
             BotCommand::Queue(QueueCommand::Clear),
             BotCommand::Queue(QueueCommand::Advance),
+            BotCommand::SetCommandPolicy(ChatCommandPolicy::Groups {
+                server_group_ids: vec![6, 9],
+            }),
         ];
         for cmd in cmds {
             let json = serde_json::to_string(&cmd).unwrap();

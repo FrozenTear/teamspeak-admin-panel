@@ -41,6 +41,8 @@ Snake-case strings: `"disconnected" | "connecting" | "connected" | "in_channel" 
 | `POST` | `/api/music-bots/{id}/join` | `JoinChannelRequest` | `202` | Dispatches `BotCommand::JoinChannel`. |
 | `POST` | `/api/music-bots/{id}/leave` | — | `202` | Dispatches `BotCommand::LeaveChannel`. |
 | `GET` | `/api/music-bots/{id}/events` | — | `text/event-stream` | SSE stream of `BotEventWire` events. Tagged `type` discriminator. 15 s keep-alive. Auth: `Authorization: Bearer` **or** `?token=<access_jwt>` (same access-JWT path as `/api/ws`). |
+| `GET` | `/api/music-bots/{id}/command-policy` | — | `200 ChatCommandPolicyResponse` | Who may use the bot's chat control commands: `{ "botId", "policy": {"mode": "everyone" \| "registered" \| "groups", "serverGroupIds"?: [..]}, "isDefault" }`. `isDefault` is true when nothing is stored. Same visibility as the detail route. |
+| `PUT` | `/api/music-bots/{id}/command-policy` | `ChatCommandPolicy` | `200 ChatCommandPolicyResponse` | Moderator+ with server write access. Stores the policy (group ids sorted/deduped; id `0` or more than 64 ids → `400`) and applies it live, including to the server's summon clients. Audited as `music_bot.command_policy`. See `chat-commands.md#permissions`. |
 | `GET` | `/api/music-bots/bug-report-context` | — | `200 MusicBotBugReportContext` | In-process snapshot for operator bug reports. See [Bug-report context](#bug-report-context). |
 
 ### Audio control (PURA-126 WS-6 follow-up)

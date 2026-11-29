@@ -34,6 +34,7 @@ async fn migrations_apply_priority_slice_on_fresh_db() {
             "0018_music_bot_runtime".to_string(),
             "0019_music_summon_cap".to_string(),
             "0020_music_summon_home".to_string(),
+            "0021_music_bot_command_policy".to_string(),
         ],
         "first run should apply every migration"
     );
@@ -53,7 +54,7 @@ async fn migrations_runner_is_idempotent() {
     );
     assert_eq!(
         second.skipped.len(),
-        20,
+        21,
         "second run should skip every migration applied on the first run"
     );
 }

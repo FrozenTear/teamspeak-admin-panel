@@ -300,12 +300,16 @@ mod server_entry {
                     let id = music_bot::BotId(row.id as u64);
                     let summon_cap = summon_cap_for_bot(&summon_caps, &row.serverAddr);
                     let summon_home = summon_home_for_bot(&summon_caps, &row.serverAddr);
+                    // No stored policy (a row saved before command gating)
+                    // runs with `DEFAULT_CHAT_COMMAND_POLICY`.
+                    let command_policy = row.command_policy().unwrap_or_default();
                     let config = music_bot::BotConfig::new(
                         row.name,
                         std::path::PathBuf::from(row.identityPath),
                     )
                     .with_server_addr(row.serverAddr)
-                    .with_auto_connect(row.autoConnect);
+                    .with_auto_connect(row.autoConnect)
+                    .with_command_policy(command_policy);
                     match state
                         .music_bots
                         .supervisor

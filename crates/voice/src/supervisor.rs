@@ -19,6 +19,7 @@ use crate::bot::run_bot;
 use crate::command::BotCommand;
 use crate::config::{BotConfig, BotId};
 use crate::event::BotEvent;
+use crate::perms::{PolicyCell, policy_cell};
 use crate::store::{
     InMemoryMusicBotStore, LibraryEntry, LibraryEntryId, MusicBotStore, NewLibraryEntry,
     PlaylistName, StoreResult, Track,
@@ -79,6 +80,14 @@ fn spawn_bot_with(
     };
     #[cfg(test)]
     let volume = bot_volume.clone();
+    // The live chat-command policy. The handle writes it on
+    // `SetCommandPolicy`; the actor reads it per chat line, and the
+    // director reads it for this server's summon clients.
+    let policy = policy_cell(config.command_policy.clone());
+    if let Some(director) = summon {
+        director.register_policy(&config.server_addr, id.0, policy.clone());
+    }
+    let policy_for_actor = policy.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_BUFFER);
     let (event_tx, _) = broadcast::channel(config.event_buffer.max(1));
     let event_tx_for_actor = event_tx.clone();
@@ -94,12 +103,14 @@ fn spawn_bot_with(
             yt_cookie,
             yt_api_key,
             bot_volume,
+            policy_for_actor,
         )
         .await;
     });
     BotHandle {
         id,
         config,
+        policy,
         commands: cmd_tx,
         events: event_tx,
         join,
@@ -114,6 +125,8 @@ fn spawn_bot_with(
 pub struct BotHandle {
     id: BotId,
     config: BotConfig,
+    /// Live chat-command policy, shared with the actor and the director.
+    policy: PolicyCell,
     commands: mpsc::Sender<BotCommand>,
     events: broadcast::Sender<BotEvent>,
     join: JoinHandle<()>,
@@ -137,6 +150,9 @@ impl BotHandle {
     /// commands by closing the channel — it emits `BotEvent::Error`
     /// instead.
     pub async fn send(&self, cmd: BotCommand) -> Result<(), SendError> {
+        let Some(cmd) = self.apply_locally(cmd)? else {
+            return Ok(());
+        };
         self.commands
             .send(cmd)
             .await
@@ -145,10 +161,39 @@ impl BotHandle {
 
     /// Try to dispatch without awaiting capacity.
     pub fn try_send(&self, cmd: BotCommand) -> Result<(), SendError> {
+        let Some(cmd) = self.apply_locally(cmd)? else {
+            return Ok(());
+        };
         self.commands.try_send(cmd).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => SendError::Full,
             mpsc::error::TrySendError::Closed(_) => SendError::ActorGone,
         })
+    }
+
+    /// The chat-command policy in force now.
+    pub fn command_policy(&self) -> crate::ChatCommandPolicy {
+        crate::perms::read_policy(&self.policy)
+    }
+
+    /// Commands the handle answers itself. `SetCommandPolicy` writes the
+    /// live cell: it is valid in every lifecycle state, so it must not
+    /// wait behind (or be rejected by) the actor's state machine. Returns
+    /// the command when the actor should get it.
+    fn apply_locally(&self, cmd: BotCommand) -> Result<Option<BotCommand>, SendError> {
+        match cmd {
+            BotCommand::SetCommandPolicy(policy) => {
+                if self.commands.is_closed() {
+                    return Err(SendError::ActorGone);
+                }
+                // The panel validates before sending; a value that does
+                // not normalize (group 0) is harmless and kept as sent.
+                let policy = policy.clone().normalized().unwrap_or(policy);
+                info!(bot = %self.id, ?policy, "chat command policy set");
+                *self.policy.write().unwrap_or_else(|err| err.into_inner()) = policy;
+                Ok(None)
+            }
+            other => Ok(Some(other)),
+        }
     }
 
     /// Subscribe to this bot's event stream. Receivers are independent —
@@ -598,6 +643,65 @@ mod tests {
         );
         assert!(sup.list().await.is_empty());
         assert!(sup.summon().is_closing_for_tests());
+    }
+
+    /// `SetCommandPolicy` lands in the live cell from any lifecycle state
+    /// (this bot never connects), reaches the server's summon gate, and
+    /// a shut-down bot no longer counts there.
+    #[tokio::test]
+    async fn set_command_policy_updates_the_bot_and_the_summon_gate() {
+        use crate::ChatCommandPolicy;
+        use crate::perms::{Caller, Denial};
+
+        let sup = BotSupervisor::new();
+        let cookie = Arc::new(RwLock::new(None));
+        let api_key = Arc::new(RwLock::new(None));
+        let config = idle_config("gated")
+            .with_server_addr("Gate.Example")
+            .with_command_policy(ChatCommandPolicy::Groups {
+                server_group_ids: vec![6],
+            });
+        let id = sup.spawn(config, cookie, api_key).await;
+        let member = Caller {
+            server_groups: [12].into_iter().collect(),
+            guest_group: 8,
+        };
+        // The summon gate reads the spawn-time policy, keyed by the
+        // canonical address.
+        assert_eq!(
+            sup.summon()
+                .summon_access("gate.example:9987", Some(&member)),
+            Err(Denial::NotInGroups { allowed: vec![6] })
+        );
+
+        sup.send(
+            id,
+            BotCommand::SetCommandPolicy(ChatCommandPolicy::Groups {
+                server_group_ids: vec![12, 12],
+            }),
+        )
+        .await
+        .expect("set policy");
+        let bots = sup.bots.lock().await;
+        assert_eq!(
+            bots.get(&id).unwrap().command_policy(),
+            ChatCommandPolicy::Groups {
+                server_group_ids: vec![12]
+            },
+            "stored normalized"
+        );
+        drop(bots);
+        assert_eq!(
+            sup.summon().summon_access("gate.example", Some(&member)),
+            Ok(())
+        );
+
+        sup.shutdown_bot(id).await.expect("shutdown");
+        // No saved bot left: the default policy, not the removed bot's.
+        assert_eq!(
+            sup.summon().summon_access("gate.example", Some(&member)),
+            crate::perms::may_control(&crate::DEFAULT_CHAT_COMMAND_POLICY, Some(&member))
+        );
     }
 
     /// PURA-357 — a rehydrated bot keeps its persisted id, and a bot

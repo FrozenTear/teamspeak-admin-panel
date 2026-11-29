@@ -46,6 +46,7 @@ use crate::chat;
 use crate::command::{AudioCommand, AudioSource, BotCommand, ChannelId, QueueCommand};
 use crate::config::{BotConfig, BotId};
 use crate::event::{BotError, BotEvent, DisconnectKind};
+use crate::perms::{Caller, PolicyCell};
 use crate::state::BotState;
 use crate::store::{MusicBotStore, StoreError, Track, TrackId};
 
@@ -76,6 +77,7 @@ pub(crate) async fn run_bot(
     yt_cookie: Arc<RwLock<Option<PathBuf>>>,
     yt_api_key: Arc<RwLock<Option<String>>>,
     bot_volume: VolumeHandle,
+    policy: PolicyCell,
 ) {
     let span = tracing::info_span!("music_bot", bot_id = %bot_id, name = %config.name);
     let _enter = span.enter();
@@ -158,6 +160,7 @@ pub(crate) async fn run_bot(
                         // bridge / REST in WS-4 / WS-5 will rely on it).
                         handle_queue_command(bot_id, &store, qc, &events).await;
                     }
+                    BotCommand::SetCommandPolicy(p) => set_policy(&policy, p),
                     other => emit_rejected(&events, &other, state),
                 }
             }
@@ -233,6 +236,7 @@ pub(crate) async fn run_bot(
                                 Some(BotCommand::Queue(qc)) => {
                                     handle_queue_command(bot_id, &store, qc, &events).await;
                                 }
+                                Some(BotCommand::SetCommandPolicy(p)) => set_policy(&policy, p),
                                 Some(other) => emit_rejected(&events, &other, state),
                             }
                         }
@@ -272,6 +276,7 @@ pub(crate) async fn run_bot(
                                     Arc::clone(&yt_cookie),
                                     Arc::clone(&yt_api_key),
                                     bot_volume.clone(),
+                                    Arc::clone(&policy),
                                 )
                                 .await;
                                 (outcome, None)
@@ -289,6 +294,7 @@ pub(crate) async fn run_bot(
                                     Arc::clone(&yt_cookie),
                                     Arc::clone(&yt_api_key),
                                     bot_volume.clone(),
+                                    Arc::clone(&policy),
                                 )
                                 .await;
                                 (outcome, Some(con))
@@ -581,6 +587,13 @@ fn emit_loop_stall(arm: &'static str, elapsed: Duration, detail: String) {
     );
 }
 
+/// `BotCommand::SetCommandPolicy` that reached the actor. `BotHandle`
+/// normally applies it before it gets here; a command sent on the raw
+/// channel still lands in the same cell instead of being rejected.
+fn set_policy(cell: &PolicyCell, policy: crate::ChatCommandPolicy) {
+    *cell.write().unwrap_or_else(|err| err.into_inner()) = policy;
+}
+
 /// Stable `&'static str` name for a [`BotCommand`] — used by
 /// rejected-command logging and the connected-loop stall watchdog.
 fn command_label(cmd: &BotCommand) -> &'static str {
@@ -592,6 +605,7 @@ fn command_label(cmd: &BotCommand) -> &'static str {
         BotCommand::Shutdown => "Shutdown",
         BotCommand::Audio(_) => "Audio",
         BotCommand::Queue(_) => "Queue",
+        BotCommand::SetCommandPolicy(_) => "SetCommandPolicy",
     }
 }
 
@@ -625,6 +639,7 @@ async fn run_connected_loop(
     yt_cookie: Arc<RwLock<Option<PathBuf>>>,
     yt_api_key: Arc<RwLock<Option<String>>>,
     bot_volume: VolumeHandle,
+    policy: PolicyCell,
 ) -> ConnectedExit {
     // PURA-154 — `current_audio` is `Some` while a pipeline is spawned.
     // The connected loop is the sole owner: the actor's lifecycle owns
@@ -722,6 +737,7 @@ async fn run_connected_loop(
                             &yt_cookie,
                             &yt_api_key,
                             &bot_volume,
+                            &policy,
                             &msg,
                         )
                         .await;
@@ -802,6 +818,7 @@ async fn run_connected_loop(
                     handle_queue_command(bot_id, store, qc, events).await;
                     log_loop_stall("command", arm_start, || "cmd=Queue".to_string());
                 }
+                Some(BotCommand::SetCommandPolicy(p)) => set_policy(&policy, p),
                 None => return ConnectedExit::Dropped("command channel closed".into()),
             },
         }
@@ -1391,6 +1408,7 @@ async fn run_split_connected_loop(
     yt_cookie: Arc<RwLock<Option<PathBuf>>>,
     yt_api_key: Arc<RwLock<Option<String>>>,
     bot_volume: VolumeHandle,
+    policy: PolicyCell,
 ) -> ConnectedExit {
     let (wire_cmd_tx, wire_cmd_rx) = mpsc::unbounded_channel::<WireCmd>();
     let (wire_evt_tx, mut wire_evt_rx) = mpsc::unbounded_channel::<WireEvent>();
@@ -1428,6 +1446,7 @@ async fn run_split_connected_loop(
                             &yt_cookie,
                             &yt_api_key,
                             &bot_volume,
+                            &policy,
                             &msg,
                         )
                         .await;
@@ -1558,6 +1577,7 @@ async fn run_split_connected_loop(
                 Some(BotCommand::Queue(qc)) => {
                     handle_queue_command(bot_id, store, qc, events).await;
                 }
+                Some(BotCommand::SetCommandPolicy(p)) => set_policy(&policy, p),
                 None => break ConnectedExit::Dropped("command channel closed".into()),
             },
         }
@@ -2515,6 +2535,11 @@ struct ChatLine {
     invoker_id: u16,
     text: String,
     origin: ChatOrigin,
+    /// The invoker's server groups as this bot's client list had them
+    /// when the line arrived, for the command gate. `None` when the
+    /// invoker was not on the list. Read here because in the split loop
+    /// only the wire task holds the connection book.
+    caller: Option<Caller>,
 }
 
 /// Where a chat line reached this bot.
@@ -2572,11 +2597,18 @@ fn extract_channel_chat(item: &StreamItem, con: &Connection) -> Vec<ChatLine> {
                 }
             }
         };
+        // Only a `!` line can be a command; skip the lookup otherwise.
+        let caller = if message.trim_start().starts_with('!') {
+            book.and_then(|book| Caller::from_book(book, invoker.id.0))
+        } else {
+            None
+        };
         out.push(ChatLine {
             invoker: invoker.name.clone(),
             invoker_id: invoker.id.0,
             text: message.clone(),
             origin,
+            caller,
         });
     }
     out
@@ -2601,6 +2633,7 @@ async fn dispatch_chat_line(
     yt_cookie: &Arc<RwLock<Option<PathBuf>>>,
     yt_api_key: &Arc<RwLock<Option<String>>>,
     bot_volume: &VolumeHandle,
+    policy: &PolicyCell,
     msg: &ChatLine,
 ) {
     if let ChatOrigin::Summon { caller_here } = msg.origin {
@@ -2637,8 +2670,19 @@ async fn dispatch_chat_line(
             // time so a key saved in `/settings` takes effect without a
             // restart; `None`/empty falls back to the `ytsearch1:` path.
             let api_key = yt_api_key.read().unwrap().clone();
-            let (reply, action) =
-                chat::handle_command(bot_id, store, events, parsed, api_key.as_deref()).await;
+            // Control commands need the invoker to pass the bot's policy;
+            // `handle_chat` refuses with a reply that says why.
+            let policy = crate::perms::read_policy(policy);
+            let (reply, action) = chat::handle_chat(
+                bot_id,
+                store,
+                events,
+                parsed,
+                api_key.as_deref(),
+                &policy,
+                msg.caller.as_ref(),
+            )
+            .await;
             wire.chat_reply(reply);
             apply_chat_audio_action(
                 wire,
@@ -3208,6 +3252,72 @@ mod tests {
         assert!(rx.try_recv().is_err(), "and ships no further WireCmd");
     }
 
+    /// Chat gating end to end on the control side: the caller the wire
+    /// side read off the book decides, and a policy written to the live
+    /// cell (what `SetCommandPolicy` does) applies to the next line.
+    #[tokio::test]
+    async fn chat_control_follows_the_callers_groups_and_the_live_policy() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<WireCmd>();
+        let store: Arc<dyn MusicBotStore> = Arc::new(InMemoryMusicBotStore::new());
+        let (events, _events_rx) = broadcast::channel(8);
+        let yt_cookie: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
+        let yt_api_key: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let volume = VolumeHandle::default();
+        let mut current_audio: Option<ActiveAudio> = None;
+        let policy = crate::perms::policy_cell(crate::ChatCommandPolicy::Registered);
+        let guest = ChatLine {
+            invoker: "guest".into(),
+            invoker_id: 5,
+            text: "!vol 10".into(),
+            origin: ChatOrigin::Channel,
+            caller: Some(Caller {
+                server_groups: [8].into_iter().collect(),
+                guest_group: 8,
+            }),
+        };
+        let next_reply = |rx: &mut mpsc::UnboundedReceiver<WireCmd>| match rx.try_recv() {
+            Ok(WireCmd::ChatReply(line)) => line,
+            _ => panic!("expected a chat reply"),
+        };
+
+        let mut wire = WireSink::Split(&tx);
+        dispatch_chat_line(
+            &mut wire,
+            &mut current_audio,
+            BotId(3),
+            "ts.example",
+            &store,
+            &events,
+            &yt_cookie,
+            &yt_api_key,
+            &volume,
+            &policy,
+            &guest,
+        )
+        .await;
+        let reply = next_reply(&mut rx);
+        assert!(reply.starts_with("!vol refused"), "{reply}");
+        assert_eq!(volume.get(), 1.0, "a refused !vol leaves the gain alone");
+
+        set_policy(&policy, crate::ChatCommandPolicy::Everyone);
+        dispatch_chat_line(
+            &mut wire,
+            &mut current_audio,
+            BotId(3),
+            "ts.example",
+            &store,
+            &events,
+            &yt_cookie,
+            &yt_api_key,
+            &volume,
+            &policy,
+            &guest,
+        )
+        .await;
+        assert_eq!(next_reply(&mut rx), "volume 10%");
+        assert!((volume.get() - 0.1).abs() < 1e-6, "gain {}", volume.get());
+    }
+
     /// Issue #93 — a direct Play over a live pipeline matches SkipNext:
     /// clear the wire receiver, then the end-of-voice packet, before the
     /// replacement is spawned. The first play has nothing to flush. Lead 0
@@ -3557,6 +3667,7 @@ mod tests {
             Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(None)),
             VolumeHandle::default(),
+            crate::perms::policy_cell(crate::ChatCommandPolicy::Everyone),
         ));
         LocalActor {
             tx,
