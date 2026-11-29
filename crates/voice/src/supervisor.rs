@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use music_bot_audio::VolumeHandle;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -498,19 +499,57 @@ impl BotSupervisor {
         }
     }
 
-    /// Tear every tracked bot down. Used on graceful service shutdown.
-    pub async fn shutdown_all(&self) {
+    /// Tear every tracked bot and every summon client down for a graceful
+    /// exit: each sends a proper TeamSpeak disconnect. All of them at
+    /// once, each bounded by `per_client`, so the whole call takes about
+    /// `per_client` however many clients there are. A client that runs
+    /// out of time is left to the process exit (the server then sees it
+    /// time out, as before).
+    ///
+    /// Summon clients stop starting from the moment this is called.
+    pub async fn shutdown_all(&self, per_client: Duration) -> ShutdownSummary {
         let handles: Vec<BotHandle> = {
             let mut map = self.bots.lock().await;
             map.drain().map(|(_, h)| h).collect()
         };
-        for handle in handles {
+        let bots = handles.len();
+        let bot_stops = futures::future::join_all(handles.into_iter().map(|handle| async move {
             let id = handle.id();
-            if let Err(err) = handle.shutdown().await {
-                warn!(%id, ?err, "bot shutdown failed");
+            match tokio::time::timeout(per_client, handle.shutdown()).await {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
+                    warn!(%id, ?err, "bot shutdown failed");
+                    false
+                }
+                Err(_) => {
+                    warn!(%id, ?per_client, "bot did not disconnect in time");
+                    false
+                }
             }
-        }
+        }));
+        let (bot_results, summons) = tokio::join!(bot_stops, self.summon.shutdown(per_client));
+        let summary = ShutdownSummary {
+            bots,
+            bots_clean: bot_results.into_iter().filter(|ok| *ok).count(),
+            summons: summons.total,
+            summons_clean: summons.clean,
+        };
+        info!(?summary, "music clients shut down");
+        summary
     }
+}
+
+/// What [`BotSupervisor::shutdown_all`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutdownSummary {
+    /// Saved bots that were running.
+    pub bots: usize,
+    /// Saved bots whose actor finished (disconnect sent) within the timeout.
+    pub bots_clean: usize,
+    /// Summon client sessions that were running.
+    pub summons: usize,
+    /// Summon sessions that ended within the timeout.
+    pub summons_clean: usize,
 }
 
 /// Lightweight read-only view used by `BotSupervisor::list`.
@@ -530,6 +569,35 @@ mod tests {
         // so the test never touches the network.
         BotConfig::new(name, std::env::temp_dir().join(format!("{name}.identity")))
             .with_auto_connect(false)
+    }
+
+    /// Graceful exit: every bot is shut down, all at once, and the map is
+    /// empty afterwards.
+    #[tokio::test]
+    async fn shutdown_all_stops_every_bot_in_parallel() {
+        let sup = BotSupervisor::new();
+        let cookie = Arc::new(RwLock::new(None));
+        let api_key = Arc::new(RwLock::new(None));
+        for n in 0..4 {
+            sup.spawn(
+                idle_config(&format!("shutdown-all-{n}")),
+                Arc::clone(&cookie),
+                Arc::clone(&api_key),
+            )
+            .await;
+        }
+        let summary = sup.shutdown_all(Duration::from_secs(3)).await;
+        assert_eq!(
+            summary,
+            ShutdownSummary {
+                bots: 4,
+                bots_clean: 4,
+                summons: 0,
+                summons_clean: 0,
+            }
+        );
+        assert!(sup.list().await.is_empty());
+        assert!(sup.summon().is_closing_for_tests());
     }
 
     /// PURA-357 — a rehydrated bot keeps its persisted id, and a bot
@@ -568,7 +636,7 @@ mod tests {
         };
         assert_eq!(ids, vec![5, 6]);
 
-        sup.shutdown_all().await;
+        sup.shutdown_all(Duration::from_secs(3)).await;
     }
 
     /// A bot the supervisor starts registers its output gain on the
@@ -619,6 +687,6 @@ mod tests {
         assert!(sup.summon().volume_for("elsewhere.example").is_none());
         assert!(sup.summon().volume_for("vol.example:9988").is_none());
 
-        sup.shutdown_all().await;
+        sup.shutdown_all(Duration::from_secs(3)).await;
     }
 }
