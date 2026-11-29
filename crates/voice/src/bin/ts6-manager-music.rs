@@ -19,8 +19,10 @@
 //! restart drops the nice until the script runs again. In-process
 //! `setpriority` of a negative nice is EPERM (uid 10001).
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -172,16 +174,107 @@ async fn main() -> Result<()> {
         std::sync::Arc::clone(&state.yt_api_key),
     );
 
+    let supervisor = std::sync::Arc::clone(&state.supervisor);
     let app = music_bot::runtime_http::router_with_auth(state, auth);
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind {}", args.listen))?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+
+    // SIGTERM is what `podman stop` / kube send. This process is PID 1 in
+    // its container, and PID 1 ignores a signal it has no handler for, so
+    // before this it sat out the stop timeout and was SIGKILLed with every
+    // bot still connected (ghosts, then ClientTooManyClones on restart).
+    let mut signals = Signals::new()?;
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let name = signals.next().await;
+        info!(signal = name, "shutdown requested — disconnecting bots");
+        let _ = stop_tx.send(true);
+        let name = signals.next().await;
+        warn!(signal = name, "second signal — exiting now");
+        std::process::exit(130);
+    });
+
+    let mut http_stop = stop_rx.clone();
+    let mut serve = tokio::spawn(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = http_stop.wait_for(|stop| *stop).await;
+            })
+            .into_future(),
+    );
+    // `biased`: once a stop is requested the server finishes almost at
+    // once, so both arms are ready. An unbiased select could take the
+    // `serve` arm and return before any bot is disconnected.
+    let mut served = None;
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|stop| *stop) => {}
+        res = &mut serve => served = Some(res),
+    }
+    if !*stop_rx.borrow()
+        && let Some(res) = served
+    {
+        // The server ended on its own, before any signal.
+        return res
+            .context("music control plane task")?
+            .context("serve music control plane");
+    }
+
+    // Bots and summon clients disconnect while HTTP drains. Each step is
+    // bounded so the whole exit stays well inside podman's 10 s default
+    // stop timeout: max(HTTP_DRAIN, PER_CLIENT) + RESOLVER_STOP ≈ 5 s.
+    let drain = async move {
+        match served {
+            // Already finished; a JoinHandle must not be polled again.
+            Some(_) => true,
+            None => tokio::time::timeout(HTTP_DRAIN, serve).await.is_ok(),
+        }
+    };
+    let (drained, summary) = tokio::join!(drain, supervisor.shutdown_all(PER_CLIENT));
+    if !drained {
+        warn!(
+            ?HTTP_DRAIN,
+            "control-plane requests still open — dropping them"
+        );
+    }
+    music_bot::shutdown_resolver(RESOLVER_STOP).await;
+    info!(?summary, "ts6-manager-music stopped");
+    Ok(())
+}
+
+/// Longest wait for in-flight control-plane requests after a stop signal.
+const HTTP_DRAIN: Duration = Duration::from_secs(2);
+/// Longest wait for one bot or summon client to send its disconnect. All
+/// of them run at once.
+const PER_CLIENT: Duration = Duration::from_secs(3);
+/// Longest wait for the yt-dlp resolver to stop and remove its files.
+const RESOLVER_STOP: Duration = Duration::from_secs(2);
+
+/// SIGTERM, SIGINT and SIGHUP, registered once at startup.
+struct Signals {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    hup: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("SIGTERM handler")?,
+            int: signal(SignalKind::interrupt()).context("SIGINT handler")?,
+            hup: signal(SignalKind::hangup()).context("SIGHUP handler")?,
         })
-        .await
-        .context("serve music control plane")
+    }
+
+    async fn next(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.term.recv() => "SIGTERM",
+            _ = self.int.recv() => "SIGINT",
+            _ = self.hup.recv() => "SIGHUP",
+        }
+    }
 }
 
 #[cfg(test)]

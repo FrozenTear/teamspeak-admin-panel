@@ -376,7 +376,7 @@ fn write_resolver_script(
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = dir.join(format!("ts6-yt-resolver-{nonce}.py"));
+    let path = dir.join(format!("{RESOLVER_FILE_PREFIX}{nonce}.py"));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -387,6 +387,20 @@ fn write_resolver_script(
     let mut file = opts.open(&path)?;
     file.write_all(RESOLVER_SCRIPT.as_bytes())?;
     Ok(path)
+}
+
+/// Write the script again at the exact path a supervisor already uses,
+/// after the script removed itself on exit. Same `O_EXCL` + `O_NOFOLLOW`
+/// rules as [`write_resolver_script`].
+fn rewrite_resolver_script(path: &Path) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(std::io::Error::other("resolver script path has no name"));
+    };
+    let stem = name
+        .strip_prefix(RESOLVER_FILE_PREFIX)
+        .and_then(|n| n.strip_suffix(".py"))
+        .ok_or_else(|| std::io::Error::other("unexpected resolver script name"))?;
+    write_resolver_script(dir, stem).map(|_| ())
 }
 
 fn random_resolver_nonce() -> std::io::Result<String> {
@@ -402,9 +416,20 @@ fn random_resolver_nonce() -> std::io::Result<String> {
 /// [`MAX_FAST_FAILS`] fast crashes). Once set, the handle's [`round_trip`]
 /// short-circuits to [`ResolverError::Unavailable`] without paying the
 /// [`CONNECT_TIMEOUT`] tax on every subsequent `!play`.
+///
+/// `stopping` + `stop` carry a graceful [`shutdown`]: the supervisor stops
+/// the child, removes the socket and script, and does not restart it.
 #[derive(Debug, Default)]
 struct SupervisorState {
     dead: AtomicBool,
+    stopping: AtomicBool,
+    stop: tokio::sync::Notify,
+}
+
+impl SupervisorState {
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
 }
 
 /// Handle to the supervised resolver process. Cheap to clone the reference;
@@ -413,6 +438,9 @@ struct SupervisorState {
 pub struct ResolverHandle {
     socket_path: PathBuf,
     state: Arc<SupervisorState>,
+    /// The supervisor task, taken by [`ResolverHandle::shutdown`] to wait
+    /// for the child to be gone. `None` for test handles with no process.
+    supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Overall round-trip budget. Defaults to [`RESOLVE_TIMEOUT`]; a test
     /// shrinks it so the failure paths can be exercised without real waits.
     resolve_timeout: Duration,
@@ -436,15 +464,25 @@ impl ResolverHandle {
     /// well before the first `!play`.
     fn spawn() -> std::io::Result<Self> {
         let dir = std::env::temp_dir();
-        let nonce = random_resolver_nonce()?;
-        let script_path = write_resolver_script(&dir, &nonce)?;
-        let socket_path = dir.join(format!("ts6-yt-resolver-{nonce}.sock"));
+        // Files left by an earlier process that died without cleaning up
+        // (SIGKILL, OOM, a crash) would otherwise pile up in /tmp.
+        sweep_stale_resolver_files(&dir);
+        // `<pid>-<nonce>`: the pid lets a later sweep tell a dead owner's
+        // files from a live one's; the nonce keeps the name unpredictable.
+        let stem = format!("{}-{}", std::process::id(), random_resolver_nonce()?);
+        let script_path = write_resolver_script(&dir, &stem)?;
+        let socket_path = dir.join(format!("{RESOLVER_FILE_PREFIX}{stem}.sock"));
         let state = Arc::new(SupervisorState::default());
         // Supervisor + its stderr reader stay on decode-rt, not voice-rt.
-        crate::runtime::spawn_decode(supervise(script_path, socket_path.clone(), state.clone()));
+        let supervisor = crate::runtime::spawn_decode(supervise(
+            script_path,
+            socket_path.clone(),
+            state.clone(),
+        ));
         Ok(Self {
             socket_path,
             state,
+            supervisor: Mutex::new(Some(supervisor)),
             resolve_timeout: RESOLVE_TIMEOUT,
             phase2_timeout: PHASE2_TIMEOUT,
             cache: UrlCache::default(),
@@ -459,6 +497,7 @@ impl ResolverHandle {
         Self {
             socket_path,
             state: Arc::new(SupervisorState::default()),
+            supervisor: Mutex::new(None),
             resolve_timeout: RESOLVE_TIMEOUT,
             phase2_timeout: PHASE2_TIMEOUT,
             cache: UrlCache::default(),
@@ -474,6 +513,7 @@ impl ResolverHandle {
         Self {
             socket_path,
             state,
+            supervisor: Mutex::new(None),
             resolve_timeout: RESOLVE_TIMEOUT,
             phase2_timeout: PHASE2_TIMEOUT,
             cache: UrlCache::default(),
@@ -493,6 +533,7 @@ impl ResolverHandle {
         Self {
             socket_path,
             state: Arc::new(SupervisorState::default()),
+            supervisor: Mutex::new(None),
             resolve_timeout,
             phase2_timeout,
             cache: UrlCache::default(),
@@ -771,6 +812,13 @@ pub fn is_warm_retryable(err: &ResolverError) -> bool {
 /// them it gives up so a structurally-broken resolver (no `python3`, no
 /// importable `yt_dlp`) cannot spin-loop — the subprocess fallback carries
 /// playback in that case.
+///
+/// The child never outlives this process: it gets `PR_SET_PDEATHSIG`
+/// before exec, and its stdin is a pipe whose write end this task holds;
+/// the script exits on EOF (see `_install_parent_guard` in
+/// `yt_resolver.py`). `kill_on_drop` alone never ran when the server was
+/// killed by a signal. A graceful [`shutdown`] stops the child here and
+/// removes the socket and script.
 async fn supervise(script: PathBuf, socket: PathBuf, state: Arc<SupervisorState>) {
     /// Crashes faster than this count against the resolver's fast-fail tally.
     const FAST_FAIL_WINDOW: Duration = Duration::from_secs(5);
@@ -778,19 +826,28 @@ async fn supervise(script: PathBuf, socket: PathBuf, state: Arc<SupervisorState>
     const MAX_FAST_FAILS: u32 = 5;
 
     let mut fast_fails = 0u32;
-    loop {
+    while !state.is_stopping() {
         // Clear any stale socket so the server's bind() succeeds.
         let _ = std::fs::remove_file(&socket);
+        // The script removes itself when it exits on a signal; put it back
+        // before a restart.
+        if !script.exists()
+            && let Err(e) = rewrite_resolver_script(&script)
+        {
+            tracing::warn!(error = %e, "yt-resolver: could not rewrite the script");
+        }
 
         let started = Instant::now();
         let mut cmd = crate::cpuset::music_command("python3");
         cmd.arg(&script)
             .arg(&socket)
+            .env(PARENT_PIPE_ENV, "1")
             .kill_on_drop(true)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         crate::cpuset::install_decode_pre_exec(&mut cmd);
+        install_parent_death_signal(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(child) => {
@@ -811,10 +868,16 @@ async fn supervise(script: PathBuf, socket: PathBuf, state: Arc<SupervisorState>
                     state.dead.store(true, Ordering::Release);
                     break;
                 }
-                tokio::time::sleep(FAST_FAIL_WINDOW).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(FAST_FAIL_WINDOW) => {}
+                    _ = state.stop.notified() => {}
+                }
                 continue;
             }
         };
+        // Held for as long as the child runs. Dropped (closed) when this
+        // task ends, and the kernel closes it if this process dies.
+        let parent_pipe = child.stdin.take();
 
         // Forward the resolver's stderr (its readiness line, yt-dlp import
         // errors) into the manager's tracing output for operator visibility.
@@ -827,7 +890,17 @@ async fn supervise(script: PathBuf, socket: PathBuf, state: Arc<SupervisorState>
             });
         }
 
-        let status = child.wait().await;
+        let status = tokio::select! {
+            status = child.wait() => status,
+            _ = state.stop.notified() => {
+                stop_child(&mut child, parent_pipe).await;
+                break;
+            }
+        };
+        drop(parent_pipe);
+        if state.is_stopping() {
+            break;
+        }
         let ran = started.elapsed();
         tracing::warn!(
             ?status,
@@ -850,9 +923,175 @@ async fn supervise(script: PathBuf, socket: PathBuf, state: Arc<SupervisorState>
             // It ran long enough to be useful; a later crash starts fresh.
             fast_fails = 0;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = state.stop.notified() => {}
+        }
     }
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&script);
+}
+
+/// How long a graceful stop waits for the resolver to exit on SIGTERM
+/// before it is killed.
+const CHILD_STOP_GRACE: Duration = Duration::from_millis(1500);
+
+/// Ask the child to exit (SIGTERM, then close its parent pipe), and kill it
+/// if it is still there after [`CHILD_STOP_GRACE`].
+async fn stop_child(
+    child: &mut tokio::process::Child,
+    parent_pipe: Option<tokio::process::ChildStdin>,
+) {
+    if let Some(pid) = child.id() {
+        // SAFETY: plain syscall on the pid of a child we have not reaped.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    drop(parent_pipe);
+    match tokio::time::timeout(CHILD_STOP_GRACE, child.wait()).await {
+        Ok(status) => tracing::info!(?status, "yt-resolver stopped"),
+        Err(_) => {
+            tracing::warn!("yt-resolver ignored SIGTERM — killing it");
+            let _ = child.kill().await;
+        }
+    }
+}
+
+/// Tells `yt_resolver.py` that stdin is the parent pipe.
+const PARENT_PIPE_ENV: &str = "TS6_RESOLVER_PARENT_PIPE";
+
+/// `PR_SET_PDEATHSIG = SIGTERM` in the child before exec, so the kernel
+/// signals the resolver when the thread that spawned it ends. That thread
+/// is a `decode-rt` worker, which lives as long as the process (that
+/// runtime never uses `block_in_place`). If the parent already died
+/// between fork and `prctl`, the spawn fails instead of leaving an orphan.
+/// The parent pipe covers the same case on platforms without `prctl`.
+fn install_parent_death_signal(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the closure only issues `prctl` and `getppid`, both
+        // async-signal-safe, and allocates nothing.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other("parent exited before exec"));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
+/// Shared prefix of the resolver's temp files (`<prefix><pid>-<nonce>.py`
+/// and `.sock`; older builds used `<prefix><nonce>`).
+const RESOLVER_FILE_PREFIX: &str = "ts6-yt-resolver-";
+
+/// Files named the pre-pid way (`<prefix><32 hex>`) are removed only when
+/// nothing answers on their socket and they are older than this.
+const LEGACY_FILE_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Who a resolver temp file belongs to, from its name alone.
+#[derive(Debug, PartialEq, Eq)]
+enum ResolverFileOwner {
+    /// `<prefix><pid>-<nonce>.{py,sock}`.
+    Pid(u32),
+    /// `<prefix><32 hex>.{py,sock}`: written before names carried a pid.
+    Legacy,
+}
+
+/// Parse a temp-dir entry name. `None` for anything that is not a
+/// resolver `.py` / `.sock` (test sockets, cookie copies, other apps).
+fn resolver_file_owner(name: &str) -> Option<(ResolverFileOwner, &str)> {
+    let rest = name.strip_prefix(RESOLVER_FILE_PREFIX)?;
+    let stem = rest
+        .strip_suffix(".py")
+        .or_else(|| rest.strip_suffix(".sock"))?;
+    let is_nonce = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_nonce(stem) {
+        return Some((ResolverFileOwner::Legacy, stem));
+    }
+    let (pid, nonce) = stem.split_once('-')?;
+    if !is_nonce(nonce) || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((ResolverFileOwner::Pid(pid.parse().ok()?), stem))
+}
+
+/// `kill(pid, 0)`: true unless the pid does not exist. A pid we may not
+/// signal (EPERM) belongs to a live process, so it counts as alive.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only checks for existence.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// True when something accepts on `socket`.
+fn socket_answers(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// Remove resolver `.py` / `.sock` files whose owner is gone. A file is
+/// removed only when it is ours (same uid, not a symlink target: the
+/// link itself is unlinked), its owning pid no longer exists and nothing
+/// answers on its socket. Legacy names have no pid and must also be older
+/// than [`LEGACY_FILE_MIN_AGE`]. Returns how many files went.
+fn sweep_stale_resolver_files(dir: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let own_pid = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((owner, stem)) = resolver_file_owner(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        let stale = match owner {
+            ResolverFileOwner::Pid(pid) => pid != own_pid && !pid_alive(pid),
+            ResolverFileOwner::Legacy => meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age >= LEGACY_FILE_MIN_AGE),
+        };
+        if !stale || socket_answers(&dir.join(format!("{RESOLVER_FILE_PREFIX}{stem}.sock"))) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, dir = %dir.display(), "removed stale yt-resolver temp files");
+    }
+    removed
 }
 
 /// Process-global resolver. `None` means the persistent service is off
@@ -898,6 +1137,38 @@ pub fn shared() -> Option<&'static ResolverHandle> {
 /// Idempotent — safe to call once at server boot.
 pub fn warm_up() {
     let _ = shared();
+}
+
+/// Stop the persistent resolver for a graceful exit: SIGTERM the Python
+/// process, kill it after a short grace, remove its socket and script, and
+/// do not restart it. Later resolves go to the subprocess path. Waits at
+/// most `timeout` for the supervisor to finish. A no-op when the resolver
+/// was never started; it is not started by this call.
+pub async fn shutdown(timeout: Duration) {
+    if let Some(Some(handle)) = RESOLVER.get() {
+        handle.shutdown(timeout).await;
+    }
+}
+
+impl ResolverHandle {
+    /// See [`shutdown`].
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.state.stopping.store(true, Ordering::Release);
+        self.state.dead.store(true, Ordering::Release);
+        // `notify_one` keeps a permit when the supervisor is between
+        // awaits, so the stop is not lost.
+        self.state.stop.notify_one();
+        let join = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(join) = join
+            && tokio::time::timeout(timeout, join).await.is_err()
+        {
+            tracing::warn!(?timeout, "yt-resolver did not stop in time");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1574,5 +1845,345 @@ mod tests {
             .expect("Play must wait for prewarm instead of timing out");
         assert_eq!(track.direct_url, "https://cdn/after-prewarm.webm");
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---------------------------------------------------------------
+    // Graceful shutdown: the resolver process must not outlive its
+    // parent, and its temp files must go with it.
+    // ---------------------------------------------------------------
+
+    /// A private scratch dir holding the resolver script, the stub
+    /// `yt_dlp` package it imports (the script's dir is `sys.path[0]`, so
+    /// the stub wins over any installed yt-dlp) and its socket. No network:
+    /// the boot prewarm fails against the stub and is caught.
+    struct ScriptDir {
+        dir: PathBuf,
+        script: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl ScriptDir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            // Short: a unix socket path is capped at 108 bytes.
+            let dir = std::env::temp_dir().join(format!("ts6rs-{}-{tag}{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("yt_dlp")).unwrap();
+            std::fs::write(dir.join("yt_dlp").join("__init__.py"), "").unwrap();
+            let stem = format!(
+                "{}-{}",
+                std::process::id(),
+                random_resolver_nonce().unwrap()
+            );
+            let script = write_resolver_script(&dir, &stem).unwrap();
+            let socket = dir.join(format!("{RESOLVER_FILE_PREFIX}{stem}.sock"));
+            Self {
+                dir,
+                script,
+                socket,
+            }
+        }
+    }
+
+    impl Drop for ScriptDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn python3_available() -> bool {
+        crate::cpuset::std_music_command("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Gone, or a zombie nobody has reaped yet (it no longer runs).
+    fn process_gone(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    async fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Pid of the python process serving `socket`, found through /proc.
+    fn resolver_pid(socket: &Path) -> Option<u32> {
+        let want = socket.to_str()?;
+        std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+            let is_python = args
+                .first()
+                .is_some_and(|a| a.ends_with(b"python3") || a.ends_with(b"python"));
+            (is_python && args.contains(&want.as_bytes())).then_some(pid)
+        })
+    }
+
+    #[test]
+    fn resolver_file_names_parse() {
+        let nonce = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            resolver_file_owner(&format!("ts6-yt-resolver-4242-{nonce}.py")),
+            Some((ResolverFileOwner::Pid(4242), &*format!("4242-{nonce}")))
+        );
+        assert_eq!(
+            resolver_file_owner(&format!("ts6-yt-resolver-4242-{nonce}.sock")).map(|o| o.0),
+            Some(ResolverFileOwner::Pid(4242))
+        );
+        assert_eq!(
+            resolver_file_owner(&format!("ts6-yt-resolver-{nonce}.py")).map(|o| o.0),
+            Some(ResolverFileOwner::Legacy)
+        );
+        for other in [
+            "ts6-yt-resolver-test-1-2.sock".to_string(),
+            format!("ts6-yt-resolver-4242-{nonce}.txt"),
+            format!("ts6-yt-resolver--{nonce}.py"),
+            "ts6-yt-resolver-4242-short.py".to_string(),
+            format!("yt-cookies-{nonce}.txt"),
+        ] {
+            assert_eq!(resolver_file_owner(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn sweep_removes_only_files_whose_owner_is_gone() {
+        let dir =
+            std::env::temp_dir().join(format!("ts6-resolver-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pid that existed and is gone now.
+        let mut child = crate::cpuset::std_music_command("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let nonce = |c: char| c.to_string().repeat(32);
+        let touch = |name: String| {
+            std::fs::write(dir.join(&name), b"x").unwrap();
+            name
+        };
+        let dead_py = touch(format!("ts6-yt-resolver-{dead}-{}.py", nonce('a')));
+        let dead_sock = touch(format!("ts6-yt-resolver-{dead}-{}.sock", nonce('a')));
+        let own = touch(format!(
+            "ts6-yt-resolver-{}-{}.py",
+            std::process::id(),
+            nonce('b')
+        ));
+        // pid 1 always exists.
+        let live = touch(format!("ts6-yt-resolver-1-{}.py", nonce('c')));
+        let legacy_new = touch(format!("ts6-yt-resolver-{}.py", nonce('d')));
+        let legacy_old = touch(format!("ts6-yt-resolver-{}.py", nonce('e')));
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(&legacy_old))
+            .unwrap()
+            .set_modified(SystemTime::now() - LEGACY_FILE_MIN_AGE - Duration::from_secs(60))
+            .unwrap();
+        let unrelated = touch("ts6-yt-resolver-test-1-2.sock".to_string());
+
+        assert_eq!(sweep_stale_resolver_files(&dir), 3);
+        for gone in [&dead_py, &dead_sock, &legacy_old] {
+            assert!(!dir.join(gone).exists(), "{gone} should be swept");
+        }
+        for kept in [&own, &live, &legacy_new, &unrelated] {
+            assert!(dir.join(kept).exists(), "{kept} must stay");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live socket keeps a dead-pid name: something still answers on it.
+    #[tokio::test]
+    async fn sweep_keeps_a_socket_that_answers() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts6-resolver-sweep-live-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = crate::cpuset::std_music_command("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let sock = dir.join(format!("ts6-yt-resolver-{dead}-{}.sock", "f".repeat(32)));
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert_eq!(sweep_stale_resolver_files(&dir), 0);
+        assert!(sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `shutdown` stops the supervised python process, removes the socket
+    /// and the script, and the supervisor does not restart it.
+    #[tokio::test]
+    async fn graceful_shutdown_stops_the_resolver_and_removes_its_files() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH");
+            return;
+        }
+        let files = ScriptDir::new("g");
+        let state = Arc::new(SupervisorState::default());
+        let join = tokio::spawn(supervise(
+            files.script.clone(),
+            files.socket.clone(),
+            state.clone(),
+        ));
+        let handle = ResolverHandle {
+            supervisor: Mutex::new(Some(join)),
+            ..ResolverHandle::for_socket_with_state(files.socket.clone(), state)
+        };
+        wait_until("resolver socket", Duration::from_secs(15), || {
+            files.socket.exists()
+        })
+        .await;
+        let pid = resolver_pid(&files.socket).expect("resolver process");
+
+        handle.shutdown(Duration::from_secs(5)).await;
+
+        assert!(process_gone(pid), "resolver {pid} still running");
+        assert!(!files.socket.exists(), "socket left behind");
+        assert!(!files.script.exists(), "script left behind");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            resolver_pid(&files.socket).is_none(),
+            "supervisor restarted it"
+        );
+        assert!(!handle.is_healthy());
+    }
+
+    /// The parent pipe: when its write end closes (the parent died, for any
+    /// reason) the resolver exits and removes its socket and script.
+    #[tokio::test]
+    async fn resolver_exits_when_the_parent_pipe_closes() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH");
+            return;
+        }
+        let files = ScriptDir::new("p");
+        let mut child = crate::cpuset::std_music_command("python3")
+            .arg(&files.script)
+            .arg(&files.socket)
+            .env(PARENT_PIPE_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until("resolver socket", Duration::from_secs(15), || {
+            files.socket.exists()
+        })
+        .await;
+        drop(child.stdin.take());
+        wait_until("resolver exit", Duration::from_secs(5), || {
+            child.try_wait().unwrap().is_some()
+        })
+        .await;
+        assert!(!files.socket.exists(), "socket left behind");
+        assert!(!files.script.exists(), "script left behind");
+    }
+
+    /// Reparenting: the parent was SIGKILLed and the resolver now hangs
+    /// off init or a subreaper. It notices within about a second.
+    #[tokio::test]
+    async fn resolver_exits_when_its_parent_is_killed() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH");
+            return;
+        }
+        let files = ScriptDir::new("r");
+        let mut parent = crate::cpuset::std_music_command("sh")
+            .arg("-c")
+            .arg("python3 \"$1\" \"$2\" </dev/null >/dev/null 2>&1 & exec sleep 60")
+            .arg("sh")
+            .arg(&files.script)
+            .arg(&files.socket)
+            .spawn()
+            .unwrap();
+        wait_until("resolver socket", Duration::from_secs(15), || {
+            files.socket.exists()
+        })
+        .await;
+        let pid = resolver_pid(&files.socket).expect("resolver process");
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        wait_until("resolver exit", Duration::from_secs(5), || {
+            process_gone(pid)
+        })
+        .await;
+        assert!(!files.socket.exists(), "socket left behind");
+        assert!(!files.script.exists(), "script left behind");
+    }
+
+    /// `PR_SET_PDEATHSIG`: the kernel signals the resolver when the thread
+    /// that spawned it ends, which is what a SIGKILL of the whole server
+    /// does to every thread. No parent pipe here, and the parent process
+    /// (this test) stays alive, so only the death signal can end it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resolver_gets_the_parent_death_signal() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH");
+            return;
+        }
+        let files = ScriptDir::new("d");
+        let (script, socket) = (files.script.clone(), files.socket.clone());
+        let pid = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut cmd = crate::cpuset::music_command("python3");
+                cmd.arg(&script)
+                    .arg(&socket)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                install_parent_death_signal(&mut cmd);
+                let child = cmd.spawn().unwrap();
+                let pid = child.id().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !socket.exists() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                std::mem::forget(child);
+                pid
+            })
+        })
+        .join()
+        .unwrap();
+        wait_until("resolver exit", Duration::from_secs(5), || {
+            process_gone(pid)
+        })
+        .await;
+        assert!(!files.socket.exists(), "socket left behind");
+        assert!(!files.script.exists(), "script left behind");
+        // Reap it; it was our child.
+        // SAFETY: waitpid on our own child's pid.
+        unsafe {
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+
+    /// The supervisor puts the script back when the process removed it on
+    /// exit and gets restarted.
+    #[test]
+    fn rewrite_restores_a_removed_script() {
+        let files = ScriptDir::new("w");
+        std::fs::remove_file(&files.script).unwrap();
+        rewrite_resolver_script(&files.script).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&files.script).unwrap(),
+            RESOLVER_SCRIPT
+        );
     }
 }

@@ -41,7 +41,7 @@ use ts6_voice_fixture::{load_or_create_identity, wait_for_connected};
 use music_bot_audio::{PipelineEvent, VolumeHandle};
 
 use crate::audio::{self, ActiveAudio, AudioMsg};
-use crate::backoff::ExponentialBackoff;
+use crate::backoff::{ExponentialBackoff, Refusal};
 use crate::chat;
 use crate::command::{AudioCommand, AudioSource, BotCommand, ChannelId, QueueCommand};
 use crate::config::{BotConfig, BotId};
@@ -83,6 +83,10 @@ pub(crate) async fn run_bot(
 
     let mut state = BotState::Disconnected;
     let mut backoff = ExponentialBackoff::new(config.backoff);
+    // Consecutive handshakes the server refused as a clone or a flood.
+    // Those wait longer, with jitter (see `Refusal::delay`). Cleared on a
+    // successful connect, like `backoff`.
+    let mut refusals: u32 = 0;
     // PURA-351 — the canonical output-gain handle. Owned by the actor so
     // an operator's volume setting survives reconnects (the connected loop
     // is re-entered on each handshake); cloned into every pipeline the bot
@@ -238,6 +242,7 @@ pub(crate) async fn run_bot(
                 match connect_result {
                     Ok((con, client_id, default_channel)) => {
                         backoff.reset();
+                        refusals = 0;
                         transition(&mut state, BotState::Connected, &events);
                         let _ = events.send(BotEvent::Connected {
                             client_id: client_id.0,
@@ -311,9 +316,24 @@ pub(crate) async fn run_bot(
                         error!(?err, "handshake failed");
                         let _ =
                             events.send(BotEvent::Error(BotError::Connection(format!("{err:#}"))));
+                        let refusal = Refusal::classify(&err);
+                        if refusal == Some(Refusal::Flood) {
+                            crate::summon::saved_bot_flood_refusal(&config.server_addr);
+                        }
                         if let Some(delay) = backoff.next_delay() {
+                            let delay = match refusal {
+                                Some(kind) => {
+                                    refusals = refusals.saturating_add(1);
+                                    kind.delay(refusals, delay, crate::backoff::jitter_unit())
+                                }
+                                None => {
+                                    refusals = 0;
+                                    delay
+                                }
+                            };
                             info!(
                                 ?delay,
+                                ?refusal,
                                 attempt = backoff.attempts(),
                                 "handshake retry sleep"
                             );
