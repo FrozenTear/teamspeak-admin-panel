@@ -137,6 +137,56 @@ fn cap_as_u32(cap: i64) -> Result<u32> {
     u32::try_from(cap).map_err(|_| anyhow::anyhow!("stored summon cap {cap} is outside u32"))
 }
 
+/// The cap to send with a bot push for `server_addr`.
+///
+/// Boot rehydration and a runtime respawn both use this. The bot row keeps
+/// the address as it was typed. The cap row is stored under the canonical
+/// socket. A value that does not fit in `u32` warns and pushes nothing,
+/// which does not arm summon.
+pub fn cap_for_server(caps: &[MusicSummonCap], server_addr: &str) -> Option<u32> {
+    let row = row_for_server(caps, server_addr)?;
+    let stored = row.cap?;
+    match u32::try_from(stored) {
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!(
+                server = %row.serverAddr,
+                stored,
+                "stored summon cap is not a u32; this push will not arm summon"
+            );
+            None
+        }
+    }
+}
+
+/// The home channel stored for `server_addr`.
+///
+/// `None` when none is picked. The push then leaves the process without one.
+pub fn home_for_server(caps: &[MusicSummonCap], server_addr: &str) -> Option<u64> {
+    let row = row_for_server(caps, server_addr)?;
+    let stored = row.homeChannel?;
+    match u64::try_from(stored) {
+        Ok(home) if home > 0 => Some(home),
+        _ => {
+            tracing::warn!(
+                server = %row.serverAddr,
+                stored,
+                "stored summon home is not a channel id; this push carries no home"
+            );
+            None
+        }
+    }
+}
+
+fn row_for_server<'a>(caps: &'a [MusicSummonCap], server_addr: &str) -> Option<&'a MusicSummonCap> {
+    let want = music_bot::canon_server_addr(server_addr);
+    if want.is_empty() {
+        return None;
+    }
+    caps.iter()
+        .find(|cap| music_bot::canon_server_addr(&cap.serverAddr) == want)
+}
+
 fn home_as_u64(home: i64) -> Result<u64> {
     u64::try_from(home)
         .ok()
@@ -237,5 +287,43 @@ mod tests {
             .await
             .expect("other port");
         assert_eq!(list(&db).await.expect("list").len(), 2);
+    }
+
+    #[test]
+    fn push_matches_the_canonical_server_address() {
+        let caps = vec![MusicSummonCap {
+            serverAddr: "ts.example:9987".into(),
+            cap: Some(3),
+            homeChannel: None,
+        }];
+        assert_eq!(cap_for_server(&caps, "TS.Example:9987"), Some(3));
+        assert_eq!(cap_for_server(&caps, "ts.example"), Some(3));
+        assert_eq!(cap_for_server(&caps, "ts.example:9988"), None);
+    }
+
+    #[test]
+    fn push_carries_the_stored_home_and_invents_neither_value() {
+        let caps = vec![
+            MusicSummonCap {
+                serverAddr: "ts.example:9987".into(),
+                cap: Some(1),
+                homeChannel: Some(12),
+            },
+            MusicSummonCap {
+                serverAddr: "ts.example:9988".into(),
+                cap: None,
+                homeChannel: Some(30),
+            },
+            MusicSummonCap {
+                serverAddr: "ts.example:9989".into(),
+                cap: Some(2),
+                homeChannel: None,
+            },
+        ];
+        assert_eq!(home_for_server(&caps, "TS.Example"), Some(12));
+        assert_eq!(home_for_server(&caps, "ts.example:9988"), Some(30));
+        assert_eq!(cap_for_server(&caps, "ts.example:9988"), None);
+        assert_eq!(home_for_server(&caps, "ts.example:9989"), None);
+        assert_eq!(home_for_server(&caps, "other.example"), None);
     }
 }

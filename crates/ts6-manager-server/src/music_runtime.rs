@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use rand::Rng;
+
 use async_trait::async_trait;
 use music_bot::runtime_api::{
     BugReportContextResponse, ListResponse, MutateOp, SendRequest, SettingsRequest, SpawnRequest,
@@ -251,6 +253,9 @@ impl MusicBotFront {
         }
     }
 
+    /// Tests build a front with no database. Production uses
+    /// [`Self::remote_persisted`].
+    #[allow(dead_code)]
     pub fn remote(base_url: impl Into<String>) -> Self {
         Self::remote_with_token(base_url, None)
     }
@@ -264,6 +269,19 @@ impl MusicBotFront {
         Self {
             inner: FrontInner::Remote(RemoteMusicRuntime::new(base_url, token)),
         }
+    }
+
+    /// Remote front that can re-spawn bots from `music_bot_runtime`.
+    pub fn remote_persisted(
+        base_url: impl Into<String>,
+        token: Option<MusicRuntimeToken>,
+        db: Arc<crate::db::Database>,
+    ) -> Self {
+        let mut front = Self::remote_with_token(base_url, token);
+        if let FrontInner::Remote(runtime) = &mut front.inner {
+            runtime.db = Some(db);
+        }
+        front
     }
 
     /// Latch tests. The 401 backoff is zero so the pump-stopped signal
@@ -319,7 +337,7 @@ impl MusicBotFront {
         match &self.inner {
             FrontInner::Local(s) => Ok(s.spawn(config, yt_cookie, yt_api_key).await),
             FrontInner::Remote(r) => {
-                r.spawn(SpawnRequest {
+                r.spawn_new(SpawnRequest {
                     config,
                     id: None,
                     summon_cap: None,
@@ -342,7 +360,7 @@ impl MusicBotFront {
         match &self.inner {
             FrontInner::Local(s) => Ok(s.spawn_with_id(id, config, yt_cookie, yt_api_key).await),
             FrontInner::Remote(r) => {
-                r.spawn(SpawnRequest {
+                r.spawn_new(SpawnRequest {
                     config,
                     id: Some(id.0),
                     summon_cap: None,
@@ -384,7 +402,7 @@ impl MusicBotFront {
                 Ok(id)
             }
             FrontInner::Remote(r) => {
-                r.spawn(SpawnRequest {
+                r.spawn_new(SpawnRequest {
                     config,
                     id: None,
                     summon_cap,
@@ -416,7 +434,7 @@ impl MusicBotFront {
                 Ok(id)
             }
             FrontInner::Remote(r) => {
-                r.spawn(SpawnRequest {
+                r.spawn_new(SpawnRequest {
                     config,
                     id: Some(id.0),
                     summon_cap,
@@ -623,6 +641,57 @@ impl MusicBotFront {
         match &self.inner {
             FrontInner::Local(s) => s.shutdown_bot(id).await.map_err(FrontSendError::from),
             FrontInner::Remote(r) => r.shutdown_bot(id).await,
+        }
+    }
+
+    /// Shut the bot down, stop its event pump, and drop its persisted row.
+    ///
+    /// An in-flight respawn holds the same per-bot lock, so the push cannot
+    /// land after this returns. A runtime that already lost the bot still
+    /// drops the row.
+    pub async fn retire_bot(
+        &self,
+        id: BotId,
+        db: &crate::db::Database,
+    ) -> Result<(), FrontSendError> {
+        match &self.inner {
+            FrontInner::Local(_) => {
+                self.shutdown_bot(id).await?;
+                if let Err(err) = crate::repos::music_bot_runtime::delete(db, id.0 as i64).await {
+                    warn!(
+                        bot = %id,
+                        error = %err,
+                        "failed to remove persisted music-bot config"
+                    );
+                }
+                Ok(())
+            }
+            FrontInner::Remote(r) => r.retire_bot(id, db).await,
+        }
+    }
+
+    #[cfg(test)]
+    async fn reconcile_missing_for_test(&self, id: BotId) -> ReconcileResult {
+        match &self.inner {
+            FrontInner::Remote(r) => r.reconcile_missing(id).await,
+            FrontInner::Local(_) => panic!("reconcile is remote-only"),
+        }
+    }
+
+    #[cfg(test)]
+    fn remote_for_reconcile_tests(
+        base_url: impl Into<String>,
+        db: Arc<crate::db::Database>,
+        backoff: MissingBackoff,
+        wait: BackoffWait,
+    ) -> Self {
+        let mut runtime = RemoteMusicRuntime::new(base_url, None);
+        runtime.db = Some(db);
+        runtime.missing_backoff = backoff;
+        runtime.backoff_wait = wait;
+        runtime.reconnect_delay = Duration::from_millis(5);
+        Self {
+            inner: FrontInner::Remote(runtime),
         }
     }
 
@@ -859,6 +928,112 @@ impl MusicBotFront {
     }
 }
 
+/// Capped wait between attempts to put a missing bot back on the runtime.
+///
+/// Production starts at 1s and doubles up to 60s. Jitter spreads the wait
+/// so a fleet of panels does not retry on the same tick. The base is capped
+/// before jitter, and the result is clamped to `max`, so a wait never
+/// exceeds 60s.
+#[derive(Clone, Copy)]
+struct MissingBackoff {
+    initial: Duration,
+    max: Duration,
+    jitter: bool,
+}
+
+impl MissingBackoff {
+    fn production() -> Self {
+        Self {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            jitter: true,
+        }
+    }
+}
+
+fn missing_bot_backoff_base(attempt: u32, initial: Duration, max: Duration) -> Duration {
+    let initial_ms = u64::try_from(initial.as_millis()).unwrap_or(u64::MAX);
+    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+    let max_ms = max_ms.max(initial_ms);
+    let scale = 2u64.checked_pow(attempt).unwrap_or(u64::MAX);
+    Duration::from_millis(initial_ms.saturating_mul(scale).min(max_ms))
+}
+
+fn missing_bot_backoff(attempt: u32, policy: MissingBackoff) -> Duration {
+    let base = missing_bot_backoff_base(attempt, policy.initial, policy.max);
+    if !policy.jitter || base.is_zero() {
+        return base;
+    }
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let max_ms = u64::try_from(policy.max.as_millis()).unwrap_or(u64::MAX);
+    let factor: f64 = rand::thread_rng().gen_range(0.75..=1.25);
+    let jittered = (base_ms as f64 * factor).round() as u64;
+    Duration::from_millis(jittered.min(max_ms))
+}
+
+/// How the pump waits out a missing-bot backoff.
+///
+/// Production sleeps. Tests record the delay and return so a schedule
+/// assertion does not wait on the wall clock.
+#[derive(Clone)]
+enum BackoffWait {
+    Sleep,
+    #[cfg(test)]
+    Record(Arc<Mutex<Vec<Duration>>>),
+}
+
+impl BackoffWait {
+    async fn wait(&self, delay: Duration) {
+        match self {
+            Self::Sleep => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            #[cfg(test)]
+            Self::Record(log) => {
+                log.lock().await.push(delay);
+            }
+        }
+    }
+}
+
+/// One bot's respawn gate. `forgotten` is set by an explicit delete and
+/// stays set across the spawn lock so an in-flight push can see it.
+struct BotSlot {
+    forgotten: AtomicBool,
+    spawn_lock: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct PumpStop {
+    flag: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReconcileResult {
+    /// The runtime has the bot. `spawned` is false when it was already listed.
+    Restored { spawned: bool },
+    /// The bot is not persisted, or delete has retired it. Stop the pump.
+    Absent,
+    /// The push did not stick. The reason is for the one backoff log line.
+    Retry(String),
+}
+
+enum PersistedRow {
+    /// This front has no database, so a 404 cannot tell a reboot from a delete.
+    Unconfigured,
+    Missing,
+    Row(crate::repos::music_bot_runtime::MusicBotRuntime),
+    Error(String),
+}
+
+enum RemoteDelete {
+    Removed,
+    AlreadyGone,
+}
+
 #[derive(Clone)]
 struct RemoteMusicRuntime {
     base: String,
@@ -868,6 +1043,20 @@ struct RemoteMusicRuntime {
     /// `None` when `MUSIC_RUNTIME_TOKEN` is unset. Not logged.
     token: Option<MusicRuntimeToken>,
     pumps: Arc<Mutex<HashMap<BotId, broadcast::Sender<BotEvent>>>>,
+    /// Per-bot respawn lock and the explicit-delete flag.
+    slots: Arc<std::sync::Mutex<HashMap<BotId, Arc<BotSlot>>>>,
+    /// Latest stop signal for each bot's event pump.
+    stops: Arc<std::sync::Mutex<HashMap<BotId, PumpStop>>>,
+    /// Persisted bots. `None` in tests that do not rehydrate.
+    db: Option<Arc<crate::db::Database>>,
+    /// Last settings push the runtime accepted. Replayed before a respawn
+    /// so a restarted music process sees the same cookie and API key the
+    /// panel already sent at boot.
+    last_settings: Arc<Mutex<Option<SettingsRequest>>>,
+    missing_backoff: MissingBackoff,
+    backoff_wait: BackoffWait,
+    /// Sleep after a non-404 stream error before the next connect.
+    reconnect_delay: Duration,
     /// One latch for every bot on this runtime, not one per bot.
     /// Any music-runtime HTTP 401 (list, command, store, settings, or
     /// one bot's event stream) sets it. Panel routes map that 401 to
@@ -911,11 +1100,246 @@ impl RemoteMusicRuntime {
             sse,
             token,
             pumps: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stops: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            db: None,
+            last_settings: Arc::new(Mutex::new(None)),
+            missing_backoff: MissingBackoff::production(),
+            backoff_wait: BackoffWait::Sleep,
+            reconnect_delay: Duration::from_secs(1),
             sse_auth_failed: Arc::new(AtomicBool::new(false)),
             auth_latched: Arc::new(Notify::new()),
             auth_pump_stopped: Arc::new(Notify::new()),
             auth_backoff: Duration::from_secs(1),
         }
+    }
+
+    fn slot(&self, id: BotId) -> Arc<BotSlot> {
+        let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+        slots
+            .entry(id)
+            .or_insert_with(|| {
+                Arc::new(BotSlot {
+                    forgotten: AtomicBool::new(false),
+                    spawn_lock: Mutex::new(()),
+                })
+            })
+            .clone()
+    }
+
+    fn is_forgotten(&self, id: BotId) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&id)
+            .is_some_and(|slot| slot.forgotten.load(Ordering::SeqCst))
+    }
+
+    /// An intentional spawn may use an id that was previously deleted.
+    fn allow_bot(&self, id: BotId) {
+        self.slot(id).forgotten.store(false, Ordering::SeqCst);
+    }
+
+    async fn spawn_new(&self, req: SpawnRequest) -> Result<BotId, MusicRuntimeError> {
+        let id = self.spawn(req).await?;
+        self.allow_bot(id);
+        Ok(id)
+    }
+
+    async fn stop_pump(&self, id: BotId) {
+        if let Some(stop) = self
+            .stops
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&id)
+            .cloned()
+        {
+            stop.flag.store(true, Ordering::SeqCst);
+            stop.wake.notify_waiters();
+        }
+        self.pumps.lock().await.remove(&id);
+    }
+
+    async fn persisted_row(&self, id: BotId) -> PersistedRow {
+        let Some(db) = &self.db else {
+            return PersistedRow::Unconfigured;
+        };
+        let Ok(stored) = i64::try_from(id.0) else {
+            return PersistedRow::Missing;
+        };
+        match crate::repos::music_bot_runtime::list(db).await {
+            Ok(rows) => rows
+                .into_iter()
+                .find(|row| row.id == stored)
+                .map(PersistedRow::Row)
+                .unwrap_or(PersistedRow::Missing),
+            Err(err) => PersistedRow::Error(err.to_string()),
+        }
+    }
+
+    async fn summon_for(&self, server_addr: &str) -> (Option<u32>, Option<u64>) {
+        let Some(db) = &self.db else {
+            return (None, None);
+        };
+        match crate::repos::music_summon_cap::list(db).await {
+            Ok(rows) => (
+                crate::repos::music_summon_cap::cap_for_server(&rows, server_addr),
+                crate::repos::music_summon_cap::home_for_server(&rows, server_addr),
+            ),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "summon lookup failed; respawn will not arm summon"
+                );
+                (None, None)
+            }
+        }
+    }
+
+    async fn replay_settings(&self) {
+        let saved = self.last_settings.lock().await.clone();
+        let Some(req) = saved else {
+            return;
+        };
+        if let Err(err) = self.push_settings(req).await {
+            warn!(
+                error = %err,
+                "failed to replay yt settings before a music-bot respawn"
+            );
+        }
+    }
+
+    /// Put a persisted bot back on the runtime under its original id.
+    ///
+    /// One spawn lock per bot. The body lists the runtime before it posts,
+    /// so a second caller that waited on the lock does not push a clone.
+    /// `forgotten` is read again after the post so a delete that arrived
+    /// during the push does not treat that bot as desired.
+    async fn reconcile_missing(&self, id: BotId) -> ReconcileResult {
+        let slot = self.slot(id);
+        if slot.forgotten.load(Ordering::SeqCst) {
+            return ReconcileResult::Absent;
+        }
+        let _guard = slot.spawn_lock.lock().await;
+        if slot.forgotten.load(Ordering::SeqCst) {
+            return ReconcileResult::Absent;
+        }
+        let row = match self.persisted_row(id).await {
+            PersistedRow::Unconfigured => {
+                return ReconcileResult::Retry(
+                    "music bot persistence is not configured on this front".into(),
+                );
+            }
+            PersistedRow::Missing => return ReconcileResult::Absent,
+            PersistedRow::Error(err) => {
+                return ReconcileResult::Retry(format!(
+                    "music bot persistence lookup failed: {err}"
+                ));
+            }
+            PersistedRow::Row(row) => row,
+        };
+        if slot.forgotten.load(Ordering::SeqCst) {
+            return ReconcileResult::Absent;
+        }
+        let (summon_cap, summon_home) = self.summon_for(&row.serverAddr).await;
+        self.replay_settings().await;
+        if slot.forgotten.load(Ordering::SeqCst) {
+            return ReconcileResult::Absent;
+        }
+        match self.list().await {
+            Ok(bots) if bots.iter().any(|bot| bot.id == id) => {
+                return ReconcileResult::Restored { spawned: false };
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return ReconcileResult::Retry(format!("list bots before respawn: {err}"));
+            }
+        }
+        if slot.forgotten.load(Ordering::SeqCst) {
+            return ReconcileResult::Absent;
+        }
+        let auto_connect = row.autoConnect;
+        let config = BotConfig::new(row.name, PathBuf::from(row.identityPath))
+            .with_server_addr(row.serverAddr)
+            .with_auto_connect(auto_connect);
+        match self
+            .spawn(SpawnRequest {
+                config,
+                id: Some(id.0),
+                summon_cap,
+                summon_home,
+            })
+            .await
+        {
+            Ok(spawned) => {
+                if slot.forgotten.load(Ordering::SeqCst) {
+                    info!(
+                        bot = %id,
+                        "respawn finished after the bot was deleted; shutdown removes it"
+                    );
+                    return ReconcileResult::Absent;
+                }
+                info!(
+                    bot = %id,
+                    spawned = %spawned,
+                    auto_connect,
+                    ?summon_cap,
+                    ?summon_home,
+                    "re-spawned persisted music bot after the runtime lost it"
+                );
+                ReconcileResult::Restored { spawned: true }
+            }
+            Err(err) => ReconcileResult::Retry(format!("respawn: {err}")),
+        }
+    }
+
+    /// Delete the runtime bot, stop its event pump, and drop the persisted row.
+    ///
+    /// The forgotten flag is set before the spawn lock so a push already
+    /// inside `reconcile_missing` observes the delete. A 404 from the runtime
+    /// still retires the row: the bot is already gone, and leaving the row
+    /// would make the next 404 create it again.
+    async fn retire_bot(&self, id: BotId, db: &crate::db::Database) -> Result<(), FrontSendError> {
+        let slot = self.slot(id);
+        slot.forgotten.store(true, Ordering::SeqCst);
+        let _guard = slot.spawn_lock.lock().await;
+        if let Err(err) = self.delete_remote(id).await {
+            slot.forgotten.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        self.stop_pump(id).await;
+        if let Err(err) = crate::repos::music_bot_runtime::delete(db, id.0 as i64).await {
+            warn!(
+                bot = %id,
+                error = %err,
+                "failed to remove persisted music-bot config"
+            );
+        }
+        Ok(())
+    }
+
+    async fn delete_remote(&self, id: BotId) -> Result<RemoteDelete, FrontSendError> {
+        let resp = match self.authorize(self.http.delete(format!("{}/v1/bots/{}", self.base, id.0)))
+        {
+            Ok(req) => req.send().await.map_err(|_| FrontSendError::ActorGone)?,
+            Err(_) => {
+                return Err(FrontSendError::Unauthorized(
+                    reqwest::StatusCode::UNAUTHORIZED,
+                ));
+            }
+        };
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.log_unauthorized("shutdown");
+            return Err(FrontSendError::Unauthorized(resp.status()));
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(RemoteDelete::AlreadyGone);
+        }
+        if !resp.status().is_success() {
+            return Err(FrontSendError::ActorGone);
+        }
+        self.clear_auth_latch();
+        Ok(RemoteDelete::Removed)
     }
 
     /// Attach `Authorization` when a token is configured. Header
@@ -1185,24 +1609,10 @@ impl RemoteMusicRuntime {
     }
 
     async fn shutdown_bot(&self, id: BotId) -> Result<(), FrontSendError> {
-        let resp = match self.authorize(self.http.delete(format!("{}/v1/bots/{}", self.base, id.0)))
-        {
-            Ok(req) => req.send().await.map_err(|_| FrontSendError::ActorGone)?,
-            Err(_) => {
-                return Err(FrontSendError::Unauthorized(
-                    reqwest::StatusCode::UNAUTHORIZED,
-                ));
-            }
-        };
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.log_unauthorized("shutdown");
-            return Err(FrontSendError::Unauthorized(resp.status()));
+        match self.delete_remote(id).await? {
+            RemoteDelete::Removed => Ok(()),
+            RemoteDelete::AlreadyGone => Err(FrontSendError::ActorGone),
         }
-        if resp.status() == reqwest::StatusCode::NOT_FOUND || !resp.status().is_success() {
-            return Err(FrontSendError::ActorGone);
-        }
-        self.clear_auth_latch();
-        Ok(())
     }
 
     async fn subscribe(
@@ -1213,29 +1623,51 @@ impl RemoteMusicRuntime {
             // Shared latch: a 401 for any bot pauses this subscribe too.
             return Err(MusicRuntimeError::unauthorized());
         }
+        if self.is_forgotten(id) {
+            return Ok(None);
+        }
         let bots = self.list().await?;
         if !bots.iter().any(|b| b.id == id) {
-            return Ok(None);
+            match self.reconcile_missing(id).await {
+                ReconcileResult::Absent => return Ok(None),
+                ReconcileResult::Restored { .. } => {}
+                ReconcileResult::Retry(_) => match self.persisted_row(id).await {
+                    PersistedRow::Row(_) if !self.is_forgotten(id) => {}
+                    _ => return Ok(None),
+                },
+            }
         }
         if self.sse_auth_failed.load(Ordering::SeqCst) {
             return Err(MusicRuntimeError::unauthorized());
         }
+        if self.is_forgotten(id) {
+            return Ok(None);
+        }
+        self.ensure_pump(id).await
+    }
+
+    async fn ensure_pump(
+        &self,
+        id: BotId,
+    ) -> Result<Option<broadcast::Receiver<BotEvent>>, MusicRuntimeError> {
         let mut pumps = self.pumps.lock().await;
         if let Some(tx) = pumps.get(&id) {
             return Ok(Some(tx.subscribe()));
         }
         let (tx, rx) = broadcast::channel(64);
+        let stop = PumpStop {
+            flag: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(Notify::new()),
+        };
+        self.stops
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(id, stop.clone());
         start_event_pump(EventPump {
-            sse: self.sse.clone(),
-            base: self.base.clone(),
-            token: self.token.clone(),
+            runtime: self.clone(),
             id,
             tx: tx.clone(),
-            pumps: Arc::clone(&self.pumps),
-            sse_auth_failed: Arc::clone(&self.sse_auth_failed),
-            auth_latched: Arc::clone(&self.auth_latched),
-            auth_pump_stopped: Arc::clone(&self.auth_pump_stopped),
-            auth_backoff: self.auth_backoff,
+            stop,
         });
         pumps.insert(id, tx);
         Ok(Some(rx))
@@ -1256,6 +1688,7 @@ impl RemoteMusicRuntime {
             return Err(runtime_err(format!("settings: {}", resp.status())));
         }
         self.clear_auth_latch();
+        *self.last_settings.lock().await = Some(req);
         Ok(())
     }
 
@@ -1361,53 +1794,41 @@ impl RemoteMusicRuntime {
 }
 
 struct EventPump {
-    sse: reqwest::Client,
-    base: String,
-    token: Option<MusicRuntimeToken>,
+    runtime: RemoteMusicRuntime,
     id: BotId,
     tx: broadcast::Sender<BotEvent>,
-    pumps: Arc<Mutex<HashMap<BotId, broadcast::Sender<BotEvent>>>>,
-    sse_auth_failed: Arc<AtomicBool>,
-    auth_latched: Arc<Notify>,
-    auth_pump_stopped: Arc<Notify>,
-    auth_backoff: Duration,
+    stop: PumpStop,
 }
 
 fn start_event_pump(pump: EventPump) {
     tokio::spawn(async move {
         let end = pump_events(&pump).await;
-        let mut map = pump.pumps.lock().await;
+        let mut map = pump.runtime.pumps.lock().await;
         let Some(existing) = map.get(&pump.id) else {
             return;
         };
         if !existing.same_channel(&pump.tx) {
             return;
         }
-        // Auth failure stops this pump after the reconnect backoff.
-        // Do not restart: a tight loop would hammer the runtime. The
-        // browser's EventSource retry is refused while the latch is
-        // set. A later 2xx clears it.
-        if matches!(end, PumpEnd::Auth) || existing.receiver_count() == 0 {
+        // Auth failure and an explicit delete stop this pump. Do not
+        // restart: a tight loop would hammer the runtime. The browser's
+        // EventSource retry is refused while the auth latch is set. A
+        // later 2xx clears that latch.
+        if matches!(end, PumpEnd::Auth | PumpEnd::Stopped) || existing.receiver_count() == 0 {
             map.remove(&pump.id);
             if matches!(end, PumpEnd::Auth) {
                 // The shared latch already paused every other bot. This
                 // signal is only so a test can observe the stop without
                 // sleeping through the backoff.
-                pump.auth_pump_stopped.notify_waiters();
+                pump.runtime.auth_pump_stopped.notify_waiters();
             }
             return;
         }
         let restart = EventPump {
-            sse: pump.sse.clone(),
-            base: pump.base.clone(),
-            token: pump.token.clone(),
+            runtime: pump.runtime.clone(),
             id: pump.id,
             tx: existing.clone(),
-            pumps: Arc::clone(&pump.pumps),
-            sse_auth_failed: Arc::clone(&pump.sse_auth_failed),
-            auth_latched: Arc::clone(&pump.auth_latched),
-            auth_pump_stopped: Arc::clone(&pump.auth_pump_stopped),
-            auth_backoff: pump.auth_backoff,
+            stop: pump.stop.clone(),
         };
         drop(map);
         start_event_pump(restart);
@@ -1444,25 +1865,51 @@ fn take_sse_events(buf: &mut String) -> Vec<BotEvent> {
 enum PumpEnd {
     Idle,
     Auth,
+    Stopped,
+}
+
+fn pump_stopped(pump: &EventPump) -> bool {
+    pump.stop.flag.load(Ordering::SeqCst) || pump.runtime.is_forgotten(pump.id)
+}
+
+/// `true` when the pump should exit. A delete wakes the wait so the
+/// backoff does not run to its cap first.
+async fn pause_for_retry(pump: &EventPump, delay: Duration) -> bool {
+    let notified = pump.stop.wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if pump_stopped(pump) {
+        return true;
+    }
+    let waiting = pump.runtime.backoff_wait.wait(delay);
+    tokio::pin!(waiting);
+    tokio::select! {
+        _ = &mut notified => true,
+        _ = &mut waiting => pump_stopped(pump),
+    }
 }
 
 async fn pump_events(pump: &EventPump) -> PumpEnd {
-    let url = format!("{}/v1/bots/{}/events", pump.base, pump.id.0);
+    let url = format!("{}/v1/bots/{}/events", pump.runtime.base, pump.id.0);
+    let mut missing_attempt = 0u32;
     loop {
-        if pump.sse_auth_failed.load(Ordering::SeqCst) {
+        if pump.runtime.sse_auth_failed.load(Ordering::SeqCst) {
             // A 401 on any runtime call (mapped to 502 music_runtime_auth)
             // set the shared latch. This bot's stream pauses with the others.
             return PumpEnd::Auth;
         }
+        if pump_stopped(pump) {
+            return PumpEnd::Stopped;
+        }
         if pump.tx.receiver_count() == 0 {
             return PumpEnd::Idle;
         }
-        let mut builder = pump.sse.get(&url);
-        if let Some(token) = &pump.token {
+        let mut builder = pump.runtime.sse.get(&url);
+        if let Some(token) = &pump.runtime.token {
             match token.authorization_header() {
                 Ok(value) => builder = builder.header(reqwest::header::AUTHORIZATION, value),
                 Err(()) => {
-                    pump.sse_auth_failed.store(true, Ordering::SeqCst);
+                    pump.runtime.sse_auth_failed.store(true, Ordering::SeqCst);
                     warn!(
                         bot = %pump.id,
                         "music runtime token cannot be encoded as an Authorization header; event stream stopped"
@@ -1473,11 +1920,15 @@ async fn pump_events(pump: &EventPump) -> PumpEnd {
         }
         match builder.send().await {
             Ok(mut resp) if resp.status().is_success() => {
-                pump.sse_auth_failed.store(false, Ordering::SeqCst);
+                missing_attempt = 0;
+                pump.runtime.sse_auth_failed.store(false, Ordering::SeqCst);
                 let mut buf = String::new();
                 loop {
                     if pump.tx.receiver_count() == 0 {
                         return PumpEnd::Idle;
+                    }
+                    if pump_stopped(pump) {
+                        return PumpEnd::Stopped;
                     }
                     match resp.chunk().await {
                         Ok(Some(bytes)) => {
@@ -1495,11 +1946,11 @@ async fn pump_events(pump: &EventPump) -> PumpEnd {
                 }
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                pump.sse_auth_failed.store(true, Ordering::SeqCst);
+                pump.runtime.sse_auth_failed.store(true, Ordering::SeqCst);
                 // One latch for every bot. Panel routes map this 401 to
                 // 502 music_runtime_auth, and the other pumps see the
                 // flag at the top of their loop.
-                pump.auth_latched.notify_waiters();
+                pump.runtime.auth_latched.notify_waiters();
                 warn!(
                     bot = %pump.id,
                     "music runtime returned 401 on the event stream; backing off and not reconnecting; other bots' event streams pause on the shared latch"
@@ -1507,8 +1958,56 @@ async fn pump_events(pump: &EventPump) -> PumpEnd {
                 // Same backoff as a transient SSE error, then stop.
                 // The next subscribe stays closed until a 2xx clears
                 // the latch, so this does not become a retry storm.
-                tokio::time::sleep(pump.auth_backoff).await;
+                tokio::time::sleep(pump.runtime.auth_backoff).await;
                 return PumpEnd::Auth;
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                drop(resp);
+                if pump_stopped(pump) {
+                    return PumpEnd::Stopped;
+                }
+                match pump.runtime.reconcile_missing(pump.id).await {
+                    ReconcileResult::Restored { spawned: true } => {
+                        missing_attempt = 0;
+                        continue;
+                    }
+                    ReconcileResult::Restored { spawned: false } => {
+                        let delay =
+                            missing_bot_backoff(missing_attempt, pump.runtime.missing_backoff);
+                        missing_attempt = missing_attempt.saturating_add(1);
+                        tracing::debug!(
+                            bot = %pump.id,
+                            backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            "music runtime lists the bot but its event stream is missing; backing off"
+                        );
+                        if pause_for_retry(pump, delay).await {
+                            return PumpEnd::Stopped;
+                        }
+                        continue;
+                    }
+                    ReconcileResult::Absent => {
+                        info!(
+                            bot = %pump.id,
+                            "music bot is not persisted; stopping its event pump"
+                        );
+                        return PumpEnd::Stopped;
+                    }
+                    ReconcileResult::Retry(reason) => {
+                        let delay =
+                            missing_bot_backoff(missing_attempt, pump.runtime.missing_backoff);
+                        missing_attempt = missing_attempt.saturating_add(1);
+                        warn!(
+                            bot = %pump.id,
+                            backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            reason,
+                            "persisted music bot was not re-spawned; backing off"
+                        );
+                        if pause_for_retry(pump, delay).await {
+                            return PumpEnd::Stopped;
+                        }
+                        continue;
+                    }
+                }
             }
             Ok(resp) => {
                 warn!(status = %resp.status(), bot = %pump.id, "music-runtime SSE HTTP error");
@@ -1517,15 +2016,20 @@ async fn pump_events(pump: &EventPump) -> PumpEnd {
                 warn!(error = %err, bot = %pump.id, "music-runtime SSE connect failed");
             }
         }
-        if pump.sse_auth_failed.load(Ordering::SeqCst) {
+        if pump.runtime.sse_auth_failed.load(Ordering::SeqCst) {
             // Shared latch, including a 401 that landed on another bot
             // while this pump was in the transient-error backoff.
             return PumpEnd::Auth;
         }
+        if pump_stopped(pump) {
+            return PumpEnd::Stopped;
+        }
         if pump.tx.receiver_count() == 0 {
             return PumpEnd::Idle;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if pause_for_retry(pump, pump.runtime.reconnect_delay).await {
+            return PumpEnd::Stopped;
+        }
     }
 }
 
@@ -2597,5 +3101,547 @@ mod tests {
             .await
             .expect("clear home");
         assert_eq!(front.read_summon_home(server).await.expect("read"), None);
+    }
+
+    fn fixed_backoff() -> MissingBackoff {
+        MissingBackoff {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            jitter: false,
+        }
+    }
+
+    async fn persisted_db(auto_connect: bool) -> Arc<crate::db::Database> {
+        let db = crate::db::connect_in_memory().await.expect("memory db");
+        crate::db::migrations::run(&db).await.expect("migrations");
+        crate::repos::music_bot_runtime::upsert(
+            &db,
+            1,
+            "DJ-Bot",
+            "Voice.Example:9987",
+            "/data/bot-1.identity",
+            auto_connect,
+        )
+        .await
+        .expect("persist bot");
+        crate::repos::music_summon_cap::upsert(&db, "voice.example", 4)
+            .await
+            .expect("cap");
+        crate::repos::music_summon_cap::upsert_home(&db, "voice.example", Some(12))
+            .await
+            .expect("home");
+        db
+    }
+
+    #[derive(Clone)]
+    struct PostHold {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[derive(Clone)]
+    struct Registry {
+        alive: Arc<Mutex<Vec<u64>>>,
+        pretend_first_list: bool,
+        first_list_done: Arc<AtomicBool>,
+        spawns: Arc<Mutex<Vec<serde_json::Value>>>,
+        commands: Arc<std::sync::atomic::AtomicU32>,
+        event_hits: Arc<std::sync::atomic::AtomicU32>,
+        post_entered: Arc<std::sync::atomic::AtomicU32>,
+        order: Arc<Mutex<Vec<&'static str>>>,
+        hold: Option<PostHold>,
+        fail_post: bool,
+    }
+
+    impl Registry {
+        fn new(pretend_first_list: bool, fail_post: bool, hold: Option<PostHold>) -> Self {
+            Self {
+                alive: Arc::new(Mutex::new(Vec::new())),
+                pretend_first_list,
+                first_list_done: Arc::new(AtomicBool::new(false)),
+                spawns: Arc::new(Mutex::new(Vec::new())),
+                commands: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                event_hits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                post_entered: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                order: Arc::new(Mutex::new(Vec::new())),
+                hold,
+                fail_post,
+            }
+        }
+    }
+
+    async fn serve_registry(reg: Registry) -> String {
+        let app = Router::new()
+            .route(
+                "/v1/bots",
+                get({
+                    let reg = reg.clone();
+                    move || {
+                        let reg = reg.clone();
+                        async move {
+                            let mut ids = reg.alive.lock().await.clone();
+                            if reg.pretend_first_list
+                                && !reg.first_list_done.swap(true, Ordering::SeqCst)
+                                && !ids.contains(&1)
+                            {
+                                ids.push(1);
+                            }
+                            reg.order.lock().await.push("list");
+                            Json(ListResponse {
+                                bots: ids
+                                    .into_iter()
+                                    .map(|id| BotInfo {
+                                        id: BotId(id),
+                                        name: "DJ-Bot".into(),
+                                        server_addr: "Voice.Example:9987".into(),
+                                    })
+                                    .collect(),
+                            })
+                        }
+                    }
+                })
+                .post({
+                    let reg = reg.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let reg = reg.clone();
+                        async move {
+                            reg.post_entered.fetch_add(1, Ordering::SeqCst);
+                            if let Some(hold) = &reg.hold {
+                                hold.entered.notify_one();
+                                hold.release.notified().await;
+                            }
+                            if reg.fail_post {
+                                reg.order.lock().await.push("spawn-fail");
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            let id = body.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            reg.alive.lock().await.push(id);
+                            reg.spawns.lock().await.push(body);
+                            reg.order.lock().await.push("spawn");
+                            Json(serde_json::json!({ "id": id })).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/bots/{id}",
+                axum::routing::delete({
+                    let reg = reg.clone();
+                    move |axum::extract::Path(id): axum::extract::Path<u64>| {
+                        let reg = reg.clone();
+                        async move {
+                            let mut alive = reg.alive.lock().await;
+                            if let Some(pos) = alive.iter().position(|bot| *bot == id) {
+                                alive.remove(pos);
+                                StatusCode::NO_CONTENT
+                            } else {
+                                StatusCode::NOT_FOUND
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/bots/{id}/command",
+                axum::routing::post({
+                    let reg = reg.clone();
+                    move || {
+                        let reg = reg.clone();
+                        async move {
+                            reg.commands.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/bots/{id}/events",
+                get({
+                    let reg = reg.clone();
+                    move |axum::extract::Path(id): axum::extract::Path<u64>| {
+                        let reg = reg.clone();
+                        async move {
+                            reg.event_hits.fetch_add(1, Ordering::SeqCst);
+                            let present = reg.alive.lock().await.contains(&id);
+                            if !present {
+                                reg.order.lock().await.push("event-404");
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            reg.order.lock().await.push("event-200");
+                            let payload =
+                                serde_json::to_string(&BotEvent::QueueEmpty).expect("event json");
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                                format!("data: {payload}\n\n"),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        format!("http://{addr}")
+    }
+
+    fn assert_respawn_body(body: &serde_json::Value, auto_connect: bool) {
+        let req: music_bot::runtime_api::SpawnRequest =
+            serde_json::from_value(body.clone()).expect("spawn body");
+        assert_eq!(req.id, Some(1));
+        assert_eq!(req.config.name, "DJ-Bot");
+        assert_eq!(req.config.server_addr, "Voice.Example:9987");
+        assert_eq!(
+            req.config.identity_path,
+            PathBuf::from("/data/bot-1.identity")
+        );
+        assert_eq!(req.config.auto_connect, auto_connect);
+        assert_eq!(req.summon_cap, Some(4));
+        assert_eq!(req.summon_home, Some(12));
+    }
+
+    #[test]
+    fn missing_bot_backoff_doubles_until_sixty_seconds() {
+        let policy = fixed_backoff();
+        let seq: Vec<u64> = (0..8)
+            .map(|attempt| missing_bot_backoff(attempt, policy).as_millis() as u64)
+            .collect();
+        assert_eq!(
+            seq,
+            vec![1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        );
+    }
+
+    #[test]
+    fn missing_bot_backoff_jitter_stays_within_the_cap() {
+        let policy = MissingBackoff {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            jitter: true,
+        };
+        let mut first_step = Vec::new();
+        for _ in 0..200 {
+            let wait = missing_bot_backoff(0, policy).as_millis() as u64;
+            assert!((750..=1_250).contains(&wait), "{wait}");
+            first_step.push(wait);
+            let capped = missing_bot_backoff(6, policy).as_millis() as u64;
+            assert!((45_000..=60_000).contains(&capped), "{capped}");
+        }
+        assert!(
+            first_step.iter().any(|wait| *wait != first_step[0]),
+            "jitter should change the wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_404_respawns_persisted_bot_and_resumes_events() {
+        let db = persisted_db(false).await;
+        let reg = Registry::new(true, false, None);
+        let url = serve_registry(reg.clone()).await;
+        let front =
+            MusicBotFront::remote_for_reconcile_tests(url, db, fixed_backoff(), BackoffWait::Sleep);
+        let mut rx = front
+            .subscribe(BotId(1))
+            .await
+            .expect("subscribe")
+            .expect("pump started from the pretended list");
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("respawned bot resumes events")
+            .expect("queue empty");
+        assert!(matches!(ev, BotEvent::QueueEmpty));
+
+        let order = reg.order.lock().await.clone();
+        let event_404 = order.iter().position(|hit| *hit == "event-404");
+        let spawn = order.iter().position(|hit| *hit == "spawn");
+        let event_200 = order.iter().position(|hit| *hit == "event-200");
+        assert!(
+            event_404 < spawn && spawn < event_200,
+            "404 must respawn before events resume, saw {order:?}"
+        );
+        let spawns = reg.spawns.lock().await.clone();
+        assert_eq!(spawns.len(), 1, "repeated 404s must not double-spawn");
+        assert_respawn_body(&spawns[0], false);
+        assert_eq!(
+            reg.commands.load(Ordering::SeqCst),
+            0,
+            "respawn must not Play"
+        );
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            reg.spawns.lock().await.len(),
+            1,
+            "a live bot must not be spawned again"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_bot_is_respawned_from_persistence() {
+        let db = persisted_db(true).await;
+        let reg = Registry::new(false, false, None);
+        let url = serve_registry(reg.clone()).await;
+        let front =
+            MusicBotFront::remote_for_reconcile_tests(url, db, fixed_backoff(), BackoffWait::Sleep);
+        let mut rx = front
+            .subscribe(BotId(1))
+            .await
+            .expect("subscribe")
+            .expect("missing persisted bot is pushed before the pump starts");
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("events follow the push")
+            .expect("event");
+        assert!(matches!(ev, BotEvent::QueueEmpty));
+        let spawns = reg.spawns.lock().await.clone();
+        assert_eq!(spawns.len(), 1);
+        assert_respawn_body(&spawns[0], true);
+        assert_eq!(reg.commands.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn persistent_404_backs_off_instead_of_retrying_every_second() {
+        let logs = Arc::new(std::sync::Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::registry().with(LogCapture(Arc::clone(&logs)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let db = persisted_db(false).await;
+        let reg = Registry::new(false, true, None);
+        let url = serve_registry(reg.clone()).await;
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let front = MusicBotFront::remote_for_reconcile_tests(
+            url,
+            db,
+            fixed_backoff(),
+            BackoffWait::Record(Arc::clone(&recorded)),
+        );
+        let rx = front
+            .subscribe(BotId(1))
+            .await
+            .expect("subscribe")
+            .expect("a failed push keeps the pump so it can back off");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if recorded.lock().await.len() >= 5 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("five backoff waits");
+
+        let waits_all: Vec<u64> = recorded
+            .lock()
+            .await
+            .iter()
+            .map(|delay| delay.as_millis() as u64)
+            .collect();
+        assert!(waits_all.len() >= 5, "{waits_all:?}");
+        assert_eq!(&waits_all[..5], &[1_000, 2_000, 4_000, 8_000, 16_000]);
+        let text = logs.lock().expect("logs").clone();
+        let warns = text
+            .lines()
+            .filter(|line| line.contains("persisted music bot was not re-spawned"))
+            .count();
+        assert!(
+            warns >= 5 && warns <= waits_all.len() + 1,
+            "one warn per backoff, not one per second; waits={waits_all:?} log:\n{text}"
+        );
+        assert!(
+            !text.contains("music-runtime SSE HTTP error"),
+            "404 must not use the flat HTTP error warn:\n{text}"
+        );
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn deleted_row_404_does_not_spawn_and_stops_the_pump() {
+        let db = crate::db::connect_in_memory().await.expect("memory db");
+        crate::db::migrations::run(&db).await.expect("migrations");
+        let reg = Registry::new(true, false, None);
+        let url = serve_registry(reg.clone()).await;
+        let front =
+            MusicBotFront::remote_for_reconcile_tests(url, db, fixed_backoff(), BackoffWait::Sleep);
+        let rx = front
+            .subscribe(BotId(1))
+            .await
+            .expect("subscribe")
+            .expect("list pretends the bot exists");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if reg.event_hits.load(Ordering::SeqCst) >= 1 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one 404");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(reg.spawns.lock().await.is_empty());
+        assert_eq!(reg.event_hits.load(Ordering::SeqCst), 1);
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn retire_stops_the_pump_and_does_not_respawn() {
+        let db = persisted_db(false).await;
+        let reg = Registry::new(true, false, None);
+        let url = serve_registry(reg.clone()).await;
+        let front = MusicBotFront::remote_for_reconcile_tests(
+            url,
+            Arc::clone(&db),
+            fixed_backoff(),
+            BackoffWait::Sleep,
+        );
+        let mut rx = front
+            .subscribe(BotId(1))
+            .await
+            .expect("subscribe")
+            .expect("pump");
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("event")
+            .expect("event");
+        assert_eq!(reg.spawns.lock().await.len(), 1);
+
+        front.retire_bot(BotId(1), &db).await.expect("retire");
+        assert!(
+            crate::repos::music_bot_runtime::list(&db)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match rx.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => return err,
+                }
+            }
+        })
+        .await
+        .expect("pump drops the sender");
+        assert!(matches!(
+            closed,
+            tokio::sync::broadcast::error::RecvError::Closed
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reg.spawns.lock().await.len(), 1, "delete must not respawn");
+        let again = front.reconcile_missing_for_test(BotId(1)).await;
+        assert_eq!(again, ReconcileResult::Absent);
+        assert_eq!(reg.spawns.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconcile_spawns_once() {
+        let db = persisted_db(false).await;
+        let hold = PostHold {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
+        let reg = Registry::new(false, false, Some(hold.clone()));
+        let url = serve_registry(reg.clone()).await;
+        let front =
+            MusicBotFront::remote_for_reconcile_tests(url, db, fixed_backoff(), BackoffWait::Sleep);
+        let entered = hold.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let first = {
+            let front = front.clone();
+            tokio::spawn(async move { front.reconcile_missing_for_test(BotId(1)).await })
+        };
+        entered.await;
+        let second = {
+            let front = front.clone();
+            tokio::spawn(async move { front.reconcile_missing_for_test(BotId(1)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            reg.post_entered.load(Ordering::SeqCst),
+            1,
+            "the second reconcile must wait instead of posting"
+        );
+        hold.release.notify_one();
+        let first = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first")
+            .expect("join");
+        let second = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("second")
+            .expect("join");
+        assert_eq!(first, ReconcileResult::Restored { spawned: true });
+        assert_eq!(second, ReconcileResult::Restored { spawned: false });
+        assert_eq!(reg.post_entered.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.spawns.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retire_during_respawn_does_not_leave_the_bot() {
+        let db = persisted_db(false).await;
+        let hold = PostHold {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
+        let reg = Registry::new(false, false, Some(hold.clone()));
+        let url = serve_registry(reg.clone()).await;
+        let front = MusicBotFront::remote_for_reconcile_tests(
+            url,
+            Arc::clone(&db),
+            fixed_backoff(),
+            BackoffWait::Sleep,
+        );
+        let entered = hold.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let reconcile = {
+            let front = front.clone();
+            tokio::spawn(async move { front.reconcile_missing_for_test(BotId(1)).await })
+        };
+        entered.await;
+        let retire = {
+            let front = front.clone();
+            let db = Arc::clone(&db);
+            tokio::spawn(async move { front.retire_bot(BotId(1), &db).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            crate::repos::music_bot_runtime::list(&db)
+                .await
+                .expect("list")
+                .len(),
+            1,
+            "retire waits for the in-flight push before dropping the row"
+        );
+        hold.release.notify_one();
+        let reconciled = tokio::time::timeout(Duration::from_secs(2), reconcile)
+            .await
+            .expect("reconcile")
+            .expect("join");
+        assert_eq!(reconciled, ReconcileResult::Absent);
+        tokio::time::timeout(Duration::from_secs(2), retire)
+            .await
+            .expect("retire")
+            .expect("join")
+            .expect("delete");
+        assert!(
+            crate::repos::music_bot_runtime::list(&db)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        assert!(reg.alive.lock().await.is_empty(), "runtime bot was removed");
+        assert_eq!(reg.post_entered.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            front.reconcile_missing_for_test(BotId(1)).await,
+            ReconcileResult::Absent
+        );
+        assert_eq!(reg.post_entered.load(Ordering::SeqCst), 1);
     }
 }

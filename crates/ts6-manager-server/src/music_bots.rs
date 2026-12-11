@@ -64,6 +64,10 @@ impl MusicBotService {
     /// Contabo / kube: fullstack talks to `ts6-manager-music` over loopback.
     /// `token` is the env-only `MUSIC_RUNTIME_TOKEN`. `None` sends no
     /// `Authorization` header.
+    ///
+    /// Tests use this when the case has no database. Production boot uses
+    /// [`Self::remote_persisted`] so a runtime 404 can re-spawn saved bots.
+    #[allow(dead_code)]
     pub fn remote(
         identity_dir: PathBuf,
         runtime_url: impl Into<String>,
@@ -76,6 +80,22 @@ impl MusicBotService {
         };
         Self {
             supervisor,
+            identity_dir: Arc::new(identity_dir),
+            liveness: Arc::new(LivenessTracker::default()),
+            requests: Arc::new(RequestLog::default()),
+            summon_saves: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Remote front whose event pump can re-spawn bots stored in `db`.
+    pub fn remote_persisted(
+        identity_dir: PathBuf,
+        runtime_url: impl Into<String>,
+        token: Option<crate::music_runtime::MusicRuntimeToken>,
+        db: Arc<crate::db::Database>,
+    ) -> Self {
+        Self {
+            supervisor: MusicBotFront::remote_persisted(runtime_url, token, db),
             identity_dir: Arc::new(identity_dir),
             liveness: Arc::new(LivenessTracker::default()),
             requests: Arc::new(RequestLog::default()),
