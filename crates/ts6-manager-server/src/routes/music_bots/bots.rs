@@ -231,7 +231,7 @@ async fn shutdown(
     state
         .music_bots
         .supervisor
-        .shutdown_bot(bot)
+        .retire_bot(bot, &state.db)
         .await
         .map_err(translate_send_error)?;
     let orphaned = binding.is_none();
@@ -250,13 +250,6 @@ async fn shutdown(
         started.elapsed(),
     )
     .emit();
-
-    // PURA-357 — drop the persisted config so a deleted bot does not
-    // come back on the next boot. Best-effort: the bot is already torn
-    // down, so a DB error here is logged rather than surfaced.
-    if let Err(err) = crate::repos::music_bot_runtime::delete(&state.db, id as i64).await {
-        warn!(bot = %bot, ?err, "failed to remove persisted music-bot config");
-    }
 
     Ok(StatusCode::NO_CONTENT)
 }

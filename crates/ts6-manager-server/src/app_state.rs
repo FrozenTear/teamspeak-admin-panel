@@ -166,7 +166,7 @@ impl AppState {
         let yt_api_key = Arc::new(RwLock::new(cfg.youtube_api_key.clone()));
 
         Self {
-            db,
+            db: db.clone(),
             jwt_secret: Arc::new(cfg.jwt_secret.as_bytes().to_vec()),
             jwt_access_expiry: cfg.jwt_access_expiry,
             jwt_refresh_expiry: cfg.jwt_refresh_expiry,
@@ -176,10 +176,11 @@ impl AppState {
             ws_hub: Hub::new(),
             widget_cache: WidgetCache::new(),
             music_bots: match cfg.music_runtime_url.as_deref() {
-                Some(url) => MusicBotService::remote(
+                Some(url) => MusicBotService::remote_persisted(
                     music_bot_identity_dir,
                     url,
                     cfg.music_runtime_token.clone(),
+                    db.clone(),
                 ),
                 None => MusicBotService::new(music_bot_identity_dir),
             },
