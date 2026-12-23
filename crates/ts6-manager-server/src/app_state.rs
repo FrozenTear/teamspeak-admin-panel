@@ -111,6 +111,8 @@ pub struct AppState {
     /// token/repo are unset so `POST /api/bug-reports` can 503 without
     /// crashing boot.
     pub bug_reports: crate::bug_reports::BugReportSinkHandle,
+    /// Phase 1 Grok Bot runtime: encrypted bindings, pairing, signed webhooks.
+    pub grok: crate::grok::GrokRuntime,
 }
 
 impl AppState {
@@ -164,9 +166,23 @@ impl AppState {
         // The settings route (and the boot reload in main.rs) will replace
         // this at runtime if an operator saves a key via the UI.
         let yt_api_key = Arc::new(RwLock::new(cfg.youtube_api_key.clone()));
+        let grok_master = std::env::var("GROK_BINDING_MASTER_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.encryption_key.clone());
+        let grok_public_base = std::env::var("GROK_PUBLIC_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.frontend_url.clone());
+        let grok = crate::grok::GrokRuntime::new(
+            db.clone(),
+            &grok_master,
+            grok_public_base,
+            ssrf_resolver.clone(),
+        );
 
         Self {
-            db,
+            db: db.clone(),
             jwt_secret: Arc::new(cfg.jwt_secret.as_bytes().to_vec()),
             jwt_access_expiry: cfg.jwt_access_expiry,
             jwt_refresh_expiry: cfg.jwt_refresh_expiry,
@@ -195,6 +211,7 @@ impl AppState {
                 cfg.trusted_proxy_cidrs.clone(),
             ),
             bug_reports: crate::bug_reports::sink_from_config(&cfg.bug_reports),
+            grok,
         }
     }
 }

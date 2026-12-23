@@ -74,7 +74,7 @@ fn test_app(db: Arc<Database>) -> AppState {
         jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),
         setup_lock: Arc::new(Mutex::new(())),
         webquery: WebQueryPool::new(false),
-        control: ControlBackendPool::new(false, db),
+        control: ControlBackendPool::new(false, db.clone()),
         ws_hub: Hub::new(),
         widget_cache: crate::widgets::WidgetCache::new(),
         music_bots: crate::music_bots::MusicBotService::default_for_tests(),
@@ -87,6 +87,7 @@ fn test_app(db: Arc<Database>) -> AppState {
         music_dir: std::path::PathBuf::from("/data/music"),
         proxy_trust: crate::web::proxy::ProxyTrust::direct(),
         bug_reports: crate::bug_reports::unconfigured_sink(),
+        grok: crate::grok::GrokRuntime::for_tests(db.clone()),
     }
 }
 

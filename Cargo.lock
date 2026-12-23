@@ -9185,6 +9185,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts6-grok-core"
+version = "0.0.1"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "async-trait",
+ "chrono",
+ "hex",
+ "hmac 0.12.1",
+ "rand 0.8.6",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "ts6-ssrf",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "ts6-manager-server"
 version = "0.0.1"
 dependencies = [
@@ -9228,6 +9251,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ts6-grok-core",
  "ts6-manager-shared",
  "ts6-ssrf",
  "url",

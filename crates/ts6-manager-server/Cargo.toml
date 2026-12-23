@@ -47,6 +47,7 @@ server = [
     "dep:tower",
     "dep:tower-http",
     "dep:ts6-ssrf",
+    "dep:ts6-grok-core",
     "dep:url",
     "dep:surrealdb",
     "dep:reqwest",
@@ -116,6 +117,7 @@ tower-http = { workspace = true, optional = true }
 # `hickory` feature picks up the production DNS resolver here; the sidecar
 # opts out and uses `tokio::net::lookup_host` for its own resolver impl.
 ts6-ssrf = { workspace = true, optional = true, features = ["hickory"] }
+ts6-grok-core = { path = "../ts6-grok-core", optional = true }
 url = { workspace = true, optional = true }
 
 # Phase 1 DATA (PURA-10) — server-only.

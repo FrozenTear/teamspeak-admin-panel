@@ -29,6 +29,8 @@ mod db;
 #[cfg(feature = "server")]
 mod flow;
 #[cfg(feature = "server")]
+mod grok;
+#[cfg(feature = "server")]
 mod logging;
 #[cfg(feature = "server")]
 mod music_bots;
@@ -484,6 +486,10 @@ mod server_entry {
         // Operator bug reports (`POST /api/bug-reports`). RequireAuth;
         // GitHub sink is optional (503 when env is unset).
         let bug_reports_router = routes::bug_reports::router().with_state(state.clone());
+        // Phase 1 Grok Bot pairing / status / callback. Pairing routes are
+        // public (the nonce is the credential). Status and unbind require
+        // a panel JWT. The callback is HMAC-authenticated.
+        let grok_router = crate::grok::routes::router().with_state(state.clone());
 
         // PURA-17: `serve_dioxus_application` registers static assets +
         // server functions and adds a fallback that serves the dx-CLI
@@ -531,6 +537,7 @@ mod server_entry {
             // PURA-307 — Phase 9.2 public report/appeal surface.
             .merge(public_moderation_router)
             .merge(bug_reports_router)
+            .merge(grok_router)
             .serve_dioxus_application(serve_cfg, ui::App)
             .layer(web::cors_layer(&cfg.frontend_url));
         // Music Bot bug-report seat: merge `musicBotLatency` / `logTail`

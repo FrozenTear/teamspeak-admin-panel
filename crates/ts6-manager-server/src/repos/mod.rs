@@ -20,6 +20,7 @@ pub mod bot_executions;
 pub mod bot_flow_runs;
 pub mod bot_flows;
 pub mod bot_variables;
+pub mod grok_bindings;
 pub mod moderation_appeals;
 pub mod moderation_case_actions;
 pub mod moderation_cases;
