@@ -836,6 +836,23 @@ mod tests {
     /// The wire returns one record like `banid=42`; we lift it through
     /// `collect_records` and parse the integer.
     #[test]
+    fn sendtextmessage_private_dm_escapes_msg() {
+        let line = format!(
+            "sendtextmessage targetmode=1 target=12 msg={}",
+            escape("Linked.")
+        );
+        assert_eq!(line, "sendtextmessage targetmode=1 target=12 msg=Linked.");
+        let line = format!(
+            "sendtextmessage targetmode=1 target=12 msg={}",
+            escape("hello world")
+        );
+        assert_eq!(
+            line,
+            "sendtextmessage targetmode=1 target=12 msg=hello\\sworld"
+        );
+    }
+
+    #[test]
     fn banadd_parses_banid_from_response() {
         // Simulate the body lines a real upstream sends back. We only
         // need `collect_records` + `parse::<i64>` to wire through.

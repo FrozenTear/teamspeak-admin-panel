@@ -9,8 +9,9 @@
 //!    are skipped silently — the HTTP path has no `notify*` event
 //!    surface.
 //! 2. Subscribes to the transport's `notify*` broadcast.
-//! 3. Issues `servernotifyregister` for the four event classes the WS
-//!    topics consume (`server` / `channel` / `textserver` / `textchannel`).
+//! 3. Issues `servernotifyregister` for the event classes the WS
+//!    topics consume (`server` / `channel` / `textserver` / `textchannel`)
+//!    plus `textprivate` so query-side DMs reach the notify stream.
 //! 4. Translates each parsed [`NotifyFrame`] into a [`Topic`]
 //!    (`server:{id}:clients` for client events, `server:{id}:channels`
 //!    for channel events, `server:{id}:logs` for text messages) and
@@ -332,14 +333,16 @@ async fn run_worker(
     }
 }
 
-/// The four event classes the WS topics consume. `id=0` on the channel
-/// and textchannel registers means "every channel" — the upstream
-/// requires an explicit cid/0 sentinel for those two events.
-const REGISTER_LINES: [&str; 4] = [
+/// Event classes the WS topics consume, plus `textprivate` for DMs
+/// addressed to the query client. `id=0` on the channel and textchannel
+/// registers means "every channel" — the upstream requires an explicit
+/// cid/0 sentinel for those two events.
+pub(crate) const REGISTER_LINES: [&str; 5] = [
     "servernotifyregister event=server",
     "servernotifyregister event=channel id=0",
     "servernotifyregister event=textserver",
     "servernotifyregister event=textchannel id=0",
+    "servernotifyregister event=textprivate",
 ];
 
 /// Default virtual server. `server_connection` has no virtual-server id;
@@ -697,6 +700,35 @@ mod tests {
             assert_eq!(topic_kind, TopicKind::Channels, "wrong topic for {ev}");
             assert_eq!(envelope_kind, kind, "wrong envelope for {ev}");
         }
+    }
+
+    #[test]
+    fn register_lines_include_textprivate() {
+        assert!(REGISTER_LINES.contains(&"servernotifyregister event=textprivate"));
+        assert_eq!(REGISTER_LINES.len(), 5);
+    }
+
+    #[test]
+    fn parse_bridge_event_extracts_private_text_message() {
+        let frame = notify(
+            "notifytextmessage",
+            &[
+                ("targetmode", "1"),
+                ("msg", "!link"),
+                ("invokeruid", "uid-ada="),
+                ("invokername", "Ada"),
+                ("invokerid", "12"),
+            ],
+        );
+        assert_eq!(
+            parse_bridge_event(&frame),
+            Some(BridgeEvent::ChatMessage {
+                target_mode: "private".into(),
+                uid: "uid-ada=".into(),
+                nickname: "Ada".into(),
+                message: "!link".into(),
+            })
+        );
     }
 
     #[test]

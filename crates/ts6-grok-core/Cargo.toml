@@ -1,0 +1,34 @@
+[package]
+name = "ts6-grok-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+description = "Embeddable TS6 Grok Bot core: transports, encrypted bindings, pairing, signed webhooks. No dioxus, tsclientlib, or moq-native."
+
+[lib]
+name = "ts6_grok_core"
+path = "src/lib.rs"
+
+[dependencies]
+aes-gcm = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+hmac = "0.12"
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+ts6-ssrf = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

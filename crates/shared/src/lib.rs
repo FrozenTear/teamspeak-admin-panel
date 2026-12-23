@@ -16,6 +16,7 @@ pub mod bug_reports;
 pub mod control;
 pub mod dashboard;
 pub mod flows;
+pub mod grok;
 pub mod health;
 pub mod moderation;
 pub mod music_bots;

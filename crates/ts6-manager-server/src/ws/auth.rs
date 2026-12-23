@@ -163,7 +163,7 @@ mod tests {
         migrations::run(&db).await.unwrap();
         let control = crate::control::ControlBackendPool::new(false, db.clone());
         AppState {
-            db,
+            db: db.clone(),
             jwt_secret: Arc::new(b"test-secret-bytes-please-32-or-more".to_vec()),
             jwt_access_expiry: Duration::from_secs(900),
             jwt_refresh_expiry: Duration::from_secs(7 * 24 * 3600),
@@ -182,6 +182,7 @@ mod tests {
             music_dir: std::path::PathBuf::from("/data/music"),
             proxy_trust: crate::web::proxy::ProxyTrust::direct(),
             bug_reports: crate::bug_reports::unconfigured_sink(),
+            grok: crate::grok::GrokRuntime::for_tests(db.clone()),
         }
     }
 
